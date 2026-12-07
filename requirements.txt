@@ -9,3 +9,4 @@ matplotlib
 prophet
 statsmodels
 xlsxwriter
+xlrd>=2.0.2
