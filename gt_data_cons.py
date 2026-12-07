@@ -824,9 +824,9 @@ if combined_frames:
     st.divider()
 
     # =========================================================
-    # SECTION 5: Co-Ordered SKUs (Ordered Together in Same PO)
+    # SECTION 5: Co-Ordered SKUs (Table + Co-Occurrence Heatmap)
     # =========================================================
-    st.subheader("5. SKUs Ordered Together (Co-Purchase Analysis)")
+    st.subheader("5. SKUs Ordered Together (Co-Purchase Analysis & Heatmap)")
     st.caption(
         f"Analyzes which SKUs appear together within the same PO / Shipment across {total_shipments_count} total shipment(s)."
     )
@@ -834,7 +834,7 @@ if combined_frames:
     if not df_co_orders.empty:
         col_co1, col_co2 = st.columns([2, 1])
         co_sku_filter = col_co1.selectbox(
-            "Filter pairs by a specific SKU (or view all pairs)",
+            "Filter table pairs by a specific SKU (or view all pairs)",
             options=["All SKUs"] + all_skus,
             index=0,
         )
@@ -853,8 +853,105 @@ if combined_frames:
             ]
 
         st.dataframe(df_co_display, use_container_width=True, hide_index=True)
+
+        # --- Interactive Co-Occurrence Heatmap ---
+        st.markdown("#### SKU Co-Purchase Heatmap")
+
+        col_hm1, col_hm2, col_hm3 = st.columns([1.2, 2, 1.3])
+        hm_mode = col_hm1.radio(
+            "SKU Selection Mode",
+            options=["Top N Frequent SKUs", "Custom SKU Selection"],
+            horizontal=False,
+        )
+
+        # Rank SKUs by how many shipments they appear in
+        df_orders_tmp = df_consolidated.copy()
+        df_orders_tmp["Order_Key"] = (
+            df_orders_tmp["Supplier_Name"].astype(str)
+            + " | "
+            + df_orders_tmp["Invoice_PI_No"].astype(str)
+            + " | "
+            + df_orders_tmp["Purchase_Date"].astype(str)
+        )
+        sku_order_counts = (
+            df_orders_tmp.groupby("SKU_Name")["Order_Key"]
+            .nunique()
+            .sort_values(ascending=False)
+        )
+        ranked_skus = sku_order_counts.index.tolist()
+
+        if hm_mode == "Top N Frequent SKUs":
+            max_n = min(40, len(ranked_skus))
+            default_n = min(15, max_n)
+            top_n = col_hm2.slider(
+                "Number of SKUs to display on Heatmap",
+                min_value=min(2, max_n),
+                max_value=max(2, max_n),
+                value=max(2, default_n),
+            )
+            heatmap_skus = ranked_skus[:top_n]
+        else:
+            heatmap_skus = col_hm2.multiselect(
+                "Select SKUs for Heatmap (2 to 30 recommended)",
+                options=ranked_skus,
+                default=ranked_skus[: min(10, len(ranked_skus))],
+            )
+
+        hm_metric = col_hm3.radio(
+            "Heatmap Metric",
+            options=["Shared Shipments (Count)", "Co-Order Rate (% of Shipments)"],
+            horizontal=False,
+        )
+
+        if len(heatmap_skus) >= 2:
+            # Build symmetric co-occurrence matrix
+            matrix = pd.DataFrame(0.0, index=heatmap_skus, columns=heatmap_skus)
+            hm_set = set(heatmap_skus)
+
+            for _, row in df_co_orders.iterrows():
+                a, b = row["SKU_A"], row["SKU_B"]
+                if a in hm_set and b in hm_set:
+                    val = (
+                        row["Times_Ordered_Together"]
+                        if hm_metric == "Shared Shipments (Count)"
+                        else row["Co_Order_Rate_%"]
+                    )
+                    matrix.loc[a, b] = val
+                    matrix.loc[b, a] = val
+
+            # Mask diagonal (self-pairs) so color scale reflects cross-SKU co-orders
+            for s in heatmap_skus:
+                matrix.loc[s, s] = None
+
+            # Truncate long display labels for cleaner axes while keeping full names in hover
+            short_labels = [
+                (s[:32] + "...") if len(s) > 35 else s for s in heatmap_skus
+            ]
+            matrix_display = matrix.copy()
+            matrix_display.index = short_labels
+            matrix_display.columns = short_labels
+
+            color_label = (
+                "Shared Shipments"
+                if hm_metric == "Shared Shipments (Count)"
+                else "Co-Order Rate (%)"
+            )
+
+            fig_hm = px.imshow(
+                matrix_display,
+                text_auto=".0f" if hm_metric == "Shared Shipments (Count)" else ".1f",
+                aspect="auto",
+                color_continuous_scale="Blues",
+                labels=dict(x="SKU B", y="SKU A", color=color_label),
+                title=f"SKU Co-Purchase Matrix ({color_label})",
+            )
+            fig_hm.update_xaxes(side="bottom", tickangle=-45)
+            fig_hm.update_layout(
+                height=max(480, len(heatmap_skus) * 32),
+                margin=dict(l=20, r=20, t=50, b=20),
+            )
+            st.plotly_chart(fig_hm, use_container_width=True)
+        else:
+            st.info("Select at least 2 SKUs to render the co-occurrence heatmap.")
     else:
         st.info("Need at least one multi-SKU shipment to identify co-ordered item pairs.")
-
-else:
-    st.info("Upload an existing Master List (optional) and/or new `.xlsx` or `.xls` packing lists above to begin.")
