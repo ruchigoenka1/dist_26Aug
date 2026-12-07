@@ -74,14 +74,16 @@ def load_and_validate_master(master_file):
             )
             df = pd.read_excel(xls, sheet_name=target_sheet)
         else:
-            return pd.DataFrame(), f"Master List `{fname}` must be an `.xlsx` or `.csv` file previously exported from this app."
+            return (
+                pd.DataFrame(),
+                f"Master List `{fname}` must be an `.xlsx` or `.csv` file previously exported from this app.",
+            )
     except Exception as e:
         return pd.DataFrame(), f"Could not read Master List `{fname}`: {e}"
 
     if df.empty:
         return pd.DataFrame(), f"Master List `{fname}` is empty."
 
-    # Normalize column headers (strip spaces)
     df.columns = [str(c).strip() for c in df.columns]
 
     missing_cols = [col for col in REQUIRED_MASTER_COLS if col not in df.columns]
@@ -92,7 +94,6 @@ def load_and_validate_master(master_file):
             f"**{', '.join(missing_cols)}**. Expected columns: `{', '.join(REQUIRED_MASTER_COLS)}`.",
         )
 
-    # Validate numeric Quantity_Purchased
     df["Quantity_Purchased"] = pd.to_numeric(df["Quantity_Purchased"], errors="coerce")
     if df["Quantity_Purchased"].isna().all():
         return (
@@ -138,13 +139,28 @@ def normalize_workbook_to_grids(uploaded_file):
             sheets_data.append((sheet_name, grid, merged_ranges))
 
     elif ext == "xls":
-        xls = pd.ExcelFile(uploaded_file, engine="xlrd")
-        for sheet_name in xls.sheet_names:
-            df = pd.read_excel(xls, sheet_name=sheet_name, header=None)
-            if df.empty:
-                continue
-            grid = df.where(pd.notnull(df), None).values.tolist()
-            sheets_data.append((sheet_name, grid, []))
+        raw_bytes = uploaded_file.getvalue()
+        try:
+            xls = pd.ExcelFile(io.BytesIO(raw_bytes), engine="xlrd")
+            for sheet_name in xls.sheet_names:
+                df = pd.read_excel(xls, sheet_name=sheet_name, header=None)
+                if df.empty:
+                    continue
+                grid = df.where(pd.notnull(df), None).values.tolist()
+                sheets_data.append((sheet_name, grid, []))
+        except ImportError:
+            # Fallback if file is HTML/XML disguised with an .xls extension
+            try:
+                html_tables = pd.read_html(io.BytesIO(raw_bytes))
+                for idx, df in enumerate(html_tables):
+                    if df.empty:
+                        continue
+                    grid = df.where(pd.notnull(df), None).values.tolist()
+                    sheets_data.append((f"Table_{idx + 1}", grid, []))
+            except Exception:
+                raise ImportError(
+                    "Missing dependency `xlrd`. Run `pip install xlrd>=2.0.2` in your terminal and restart Streamlit."
+                )
 
     return sheets_data
 
@@ -435,6 +451,34 @@ def compute_co_ordered_skus(df):
     return df_pairs, total_orders
 
 
+def style_co_order_rows(df, intensity_col="Times_Ordered_Together"):
+    """Applies a row-wide background color gradient based on co-occurrence frequency."""
+    if df.empty:
+        return df
+
+    min_val = df[intensity_col].min()
+    max_val = df[intensity_col].max()
+
+    def highlight_row(row):
+        val = row[intensity_col]
+        if max_val == min_val:
+            ratio = 0.35 if val > 0 else 0.0
+        else:
+            ratio = (val - min_val) / (max_val - min_val)
+
+        alpha = round(0.12 + (ratio * 0.53), 3)
+        bg_color = f"rgba(30, 136, 229, {alpha})"
+        return [f"background-color: {bg_color};"] * len(row)
+
+    return df.style.apply(highlight_row, axis=1).format(
+        {
+            "Co_Order_Rate_%": "{:.1f}%",
+            "If_SKU_A_Then_B_%": "{:.1f}%",
+            "If_SKU_B_Then_A_%": "{:.1f}%",
+        }
+    )
+
+
 def render_chart(df, x_col, y_col, color_col, chart_type, title, x_label, y_label):
     """Renders either a grouped Bar Chart or a Line Chart with markers."""
     if df.empty:
@@ -521,7 +565,6 @@ if master_file is not None:
         )
 
 new_dfs = []
-new_line_items_list = []
 if uploaded_files:
     for f in uploaded_files:
         try:
@@ -529,7 +572,6 @@ if uploaded_files:
             if df_file.empty:
                 st.warning(f"No valid line items detected in `{f.name}`.")
             else:
-                new_line_items_list.append(df_file)
                 if aggregate_multi_carton:
                     df_grouped = (
                         df_file.groupby(
@@ -547,7 +589,6 @@ if uploaded_files:
         except Exception as e:
             st.warning(f"Error processing `{f.name}`: {e}")
 
-# Combine validated Master List + Newly Parsed Packing Lists
 combined_frames = []
 if not df_master.empty:
     combined_frames.append(df_master)
@@ -690,7 +731,6 @@ if combined_frames:
 
     include_undated = col_f3.checkbox("Include 'Undated' POs", value=True)
 
-    # Apply Company & Date Range Filters
     df_po_filtered = df_po_summary[df_po_summary["Supplier_Name"].isin(selected_suppliers)].copy()
     df_po_filtered["_dt"] = pd.to_datetime(df_po_filtered["Purchase_Date"], errors="coerce")
 
@@ -824,11 +864,12 @@ if combined_frames:
     st.divider()
 
     # =========================================================
-    # SECTION 5: Co-Ordered SKUs (Table + Co-Occurrence Heatmap)
+    # SECTION 5: Co-Ordered SKUs (Row-Shaded Table + Heatmap)
     # =========================================================
     st.subheader("5. SKUs Ordered Together (Co-Purchase Analysis & Heatmap)")
     st.caption(
-        f"Analyzes which SKUs appear together within the same PO / Shipment across {total_shipments_count} total shipment(s)."
+        f"Analyzes which SKUs appear together within the same PO / Shipment across {total_shipments_count} total shipment(s). "
+        "Row shading intensity scales with co-occurrence frequency."
     )
 
     if not df_co_orders.empty:
@@ -852,7 +893,8 @@ if combined_frames:
                 (df_co_display["SKU_A"] == co_sku_filter) | (df_co_display["SKU_B"] == co_sku_filter)
             ]
 
-        st.dataframe(df_co_display, use_container_width=True, hide_index=True)
+        styled_co_df = style_co_order_rows(df_co_display, intensity_col="Times_Ordered_Together")
+        st.dataframe(styled_co_df, use_container_width=True, hide_index=True)
 
         # --- Interactive Co-Occurrence Heatmap ---
         st.markdown("#### SKU Co-Purchase Heatmap")
@@ -864,7 +906,6 @@ if combined_frames:
             horizontal=False,
         )
 
-        # Rank SKUs by how many shipments they appear in
         df_orders_tmp = df_consolidated.copy()
         df_orders_tmp["Order_Key"] = (
             df_orders_tmp["Supplier_Name"].astype(str)
@@ -904,7 +945,6 @@ if combined_frames:
         )
 
         if len(heatmap_skus) >= 2:
-            # Build symmetric co-occurrence matrix
             matrix = pd.DataFrame(0.0, index=heatmap_skus, columns=heatmap_skus)
             hm_set = set(heatmap_skus)
 
@@ -919,11 +959,10 @@ if combined_frames:
                     matrix.loc[a, b] = val
                     matrix.loc[b, a] = val
 
-            # Mask diagonal (self-pairs) so color scale reflects cross-SKU co-orders
+            # Mask diagonal (self-pairs) so color scale highlights cross-SKU pairs
             for s in heatmap_skus:
                 matrix.loc[s, s] = None
 
-            # Truncate long display labels for cleaner axes while keeping full names in hover
             short_labels = [
                 (s[:32] + "...") if len(s) > 35 else s for s in heatmap_skus
             ]
@@ -955,3 +994,6 @@ if combined_frames:
             st.info("Select at least 2 SKUs to render the co-occurrence heatmap.")
     else:
         st.info("Need at least one multi-SKU shipment to identify co-ordered item pairs.")
+
+else:
+    st.info("Upload an existing Master List (optional) and/or new `.xlsx` or `.xls` packing lists above to begin.")
