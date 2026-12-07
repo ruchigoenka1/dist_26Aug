@@ -1,6 +1,8 @@
 import io
 import re
+from collections import Counter
 from datetime import datetime
+from itertools import combinations
 import openpyxl
 import pandas as pd
 import plotly.express as px
@@ -20,8 +22,16 @@ st.markdown(
 
 st.title("Shipment Packing List Consolidator")
 st.caption(
-    "Upload supplier packing lists (.xlsx or .xls) to detect duplicates, consolidate SKUs, track PO dates by supplier, and visualize purchase trends."
+    "Upload a previously downloaded Master List and new supplier packing lists (.xlsx / .xls) to validate, deduplicate, consolidate, and analyze SKU co-ordering patterns."
 )
+
+REQUIRED_MASTER_COLS = [
+    "Purchase_Date",
+    "Supplier_Name",
+    "Invoice_PI_No",
+    "SKU_Name",
+    "Quantity_Purchased",
+]
 
 
 def normalize_date_str(val):
@@ -42,6 +52,69 @@ def normalize_date_str(val):
     except Exception:
         pass
     return s
+
+
+def load_and_validate_master(master_file):
+    """
+    Loads a previously exported Master List (.xlsx or .csv) and validates its schema.
+    Returns (df_master, warning_message).
+    """
+    fname = master_file.name
+    ext = fname.lower().rsplit(".", 1)[-1]
+
+    try:
+        if ext == "csv":
+            df = pd.read_csv(master_file)
+        elif ext == "xlsx":
+            xls = pd.ExcelFile(master_file, engine="openpyxl")
+            target_sheet = (
+                "Consolidated_Purchases"
+                if "Consolidated_Purchases" in xls.sheet_names
+                else xls.sheet_names[0]
+            )
+            df = pd.read_excel(xls, sheet_name=target_sheet)
+        else:
+            return pd.DataFrame(), f"Master List `{fname}` must be an `.xlsx` or `.csv` file previously exported from this app."
+    except Exception as e:
+        return pd.DataFrame(), f"Could not read Master List `{fname}`: {e}"
+
+    if df.empty:
+        return pd.DataFrame(), f"Master List `{fname}` is empty."
+
+    # Normalize column headers (strip spaces)
+    df.columns = [str(c).strip() for c in df.columns]
+
+    missing_cols = [col for col in REQUIRED_MASTER_COLS if col not in df.columns]
+    if missing_cols:
+        return (
+            pd.DataFrame(),
+            f"Invalid Master List format in `{fname}`: Missing required column(s): "
+            f"**{', '.join(missing_cols)}**. Expected columns: `{', '.join(REQUIRED_MASTER_COLS)}`.",
+        )
+
+    # Validate numeric Quantity_Purchased
+    df["Quantity_Purchased"] = pd.to_numeric(df["Quantity_Purchased"], errors="coerce")
+    if df["Quantity_Purchased"].isna().all():
+        return (
+            pd.DataFrame(),
+            f"Invalid Master List format in `{fname}`: `Quantity_Purchased` contains no valid numeric values.",
+        )
+
+    df = df.dropna(subset=["SKU_Name", "Quantity_Purchased"]).copy()
+    df["Quantity_Purchased"] = df["Quantity_Purchased"].apply(
+        lambda x: int(x) if float(x).is_integer() else float(x)
+    )
+    df["Purchase_Date"] = df["Purchase_Date"].fillna("Undated").astype(str).str.strip()
+    df["Supplier_Name"] = df["Supplier_Name"].fillna("Unknown").astype(str).str.strip()
+    df["Invoice_PI_No"] = df["Invoice_PI_No"].fillna("").astype(str).str.strip()
+    df["SKU_Name"] = df["SKU_Name"].astype(str).str.strip()
+
+    if "Source_File" not in df.columns:
+        df["Source_File"] = f"Master ({fname})"
+    else:
+        df["Source_File"] = df["Source_File"].fillna(f"Master ({fname})").astype(str)
+
+    return df[REQUIRED_MASTER_COLS + ["Source_File"]], None
 
 
 def normalize_workbook_to_grids(uploaded_file):
@@ -309,8 +382,65 @@ def parse_packing_list(uploaded_file):
     return pd.DataFrame(records)
 
 
+def compute_co_ordered_skus(df):
+    """Computes pairwise co-occurrence statistics for SKUs ordered together in the same PO/shipment."""
+    df_work = df.copy()
+    df_work["Order_Key"] = (
+        df_work["Supplier_Name"].astype(str)
+        + " | "
+        + df_work["Invoice_PI_No"].astype(str)
+        + " | "
+        + df_work["Purchase_Date"].astype(str)
+    )
+
+    order_baskets = df_work.groupby("Order_Key")["SKU_Name"].apply(lambda s: sorted(set(s)))
+    total_orders = len(order_baskets)
+
+    if total_orders == 0:
+        return pd.DataFrame(), 0
+
+    sku_freq = Counter()
+    pair_freq = Counter()
+
+    for basket in order_baskets:
+        for sku in basket:
+            sku_freq[sku] += 1
+        if len(basket) >= 2:
+            for sku_a, sku_b in combinations(basket, 2):
+                pair_freq[(sku_a, sku_b)] += 1
+
+    rows = []
+    for (sku_a, sku_b), count in pair_freq.items():
+        support_pct = round((count / total_orders) * 100, 1)
+        conf_a_to_b = round((count / sku_freq[sku_a]) * 100, 1)
+        conf_b_to_a = round((count / sku_freq[sku_b]) * 100, 1)
+        rows.append(
+            {
+                "SKU_A": sku_a,
+                "SKU_B": sku_b,
+                "Times_Ordered_Together": count,
+                "Total_Shipments_Analyzed": total_orders,
+                "Co_Order_Rate_%": support_pct,
+                "If_SKU_A_Then_B_%": conf_a_to_b,
+                "If_SKU_B_Then_A_%": conf_b_to_a,
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(), total_orders
+
+    df_pairs = pd.DataFrame(rows).sort_values(
+        by=["Times_Ordered_Together", "Co_Order_Rate_%"], ascending=[False, False]
+    )
+    return df_pairs, total_orders
+
+
 def render_chart(df, x_col, y_col, color_col, chart_type, title, x_label, y_label):
     """Renders either a grouped Bar Chart or a Line Chart with markers."""
+    if df.empty:
+        st.info("No data available for the selected filters.")
+        return
+
     if chart_type == "Bar Graph":
         fig = px.bar(
             df,
@@ -343,283 +473,388 @@ def render_chart(df, x_col, y_col, color_col, chart_type, title, x_label, y_labe
     st.plotly_chart(fig, use_container_width=True)
 
 
-def to_excel_bytes(df_consolidated, df_po_summary, df_line_items):
-    """Exports Consolidated SKUs, PO Receipt Summary, and Line Items to an image-free Excel workbook."""
+def to_excel_bytes(df_consolidated, df_po_summary, df_co_orders):
+    """Exports Master Consolidated Purchases, PO Receipt Log, and Co-Ordered SKUs to an image-free Excel workbook."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_consolidated.to_excel(writer, index=False, sheet_name="Consolidated_Purchases")
         df_po_summary.to_excel(writer, index=False, sheet_name="PO_By_Supplier_Date")
-        df_line_items.to_excel(writer, index=False, sheet_name="Extracted_Line_Items")
+        if not df_co_orders.empty:
+            df_co_orders.to_excel(writer, index=False, sheet_name="Co_Ordered_SKUs")
     return output.getvalue()
 
 
-# --- Upload Section ---
-uploaded_files = st.file_uploader(
-    "Upload Shipment Packing Lists (.xlsx, .xls)",
-    type=["xlsx", "xls"],
-    accept_multiple_files=True,
-)
+# =========================================================
+# UPLOAD SECTION: Master List + New Shipment Packing Lists
+# =========================================================
+col_up1, col_up2 = st.columns(2)
+
+with col_up1:
+    master_file = st.file_uploader(
+        "Step 1 (Optional): Upload Existing Master List (.xlsx or .csv)",
+        type=["xlsx", "csv"],
+        accept_multiple_files=False,
+        help="Upload a previously downloaded Consolidated Shipments file to append new data onto it.",
+    )
+
+with col_up2:
+    uploaded_files = st.file_uploader(
+        "Step 2: Upload New Shipment Packing Lists (.xlsx, .xls)",
+        type=["xlsx", "xls"],
+        accept_multiple_files=True,
+    )
 
 aggregate_multi_carton = st.checkbox(
     "Combine split-carton rows within the same file into a single row per SKU",
     value=True,
 )
 
-if uploaded_files:
-    all_dfs = []
-    errors = []
+df_master = pd.DataFrame()
+if master_file is not None:
+    df_master, master_warn = load_and_validate_master(master_file)
+    if master_warn:
+        st.warning(master_warn)
+    else:
+        st.success(
+            f"Master List `{master_file.name}` validated and loaded ({len(df_master):,} rows, "
+            f"{df_master['SKU_Name'].nunique():,} unique SKUs)."
+        )
 
+new_dfs = []
+new_line_items_list = []
+if uploaded_files:
     for f in uploaded_files:
         try:
             df_file = parse_packing_list(f)
             if df_file.empty:
-                errors.append(f"No valid line items detected in `{f.name}`.")
+                st.warning(f"No valid line items detected in `{f.name}`.")
             else:
-                all_dfs.append(df_file)
+                new_line_items_list.append(df_file)
+                if aggregate_multi_carton:
+                    df_grouped = (
+                        df_file.groupby(
+                            ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "SKU_Name", "Source_File"],
+                            dropna=False,
+                            as_index=False,
+                        )
+                        .agg(Quantity_Purchased=("Quantity", "sum"))
+                    )
+                else:
+                    df_grouped = df_file.rename(columns={"Quantity": "Quantity_Purchased"})[
+                        REQUIRED_MASTER_COLS + ["Source_File"]
+                    ]
+                new_dfs.append(df_grouped)
         except Exception as e:
-            errors.append(f"Error processing `{f.name}`: {e}")
+            st.warning(f"Error processing `{f.name}`: {e}")
 
-    for err in errors:
-        st.warning(err)
+# Combine validated Master List + Newly Parsed Packing Lists
+combined_frames = []
+if not df_master.empty:
+    combined_frames.append(df_master)
+if new_dfs:
+    combined_frames.extend(new_dfs)
 
-    if all_dfs:
-        df_line_items = pd.concat(all_dfs, ignore_index=True)
+if combined_frames:
+    df_pre_dedup = pd.concat(combined_frames, ignore_index=True)
 
-        # Combine split-carton rows inside the same source file first (if checked)
-        if aggregate_multi_carton:
-            df_pre_dedup = (
-                df_line_items.groupby(
-                    ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "SKU_Name", "Source_File"],
-                    dropna=False,
-                    as_index=False,
-                )
-                .agg(Quantity_Purchased=("Quantity", "sum"))
+    # =========================================================
+    # DUPLICATE DETECTION CHECK (Before Adding to Main Table)
+    # =========================================================
+    dup_subset_cols = ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "SKU_Name", "Quantity_Purchased"]
+    dup_mask = df_pre_dedup.duplicated(subset=dup_subset_cols, keep=False)
+    df_duplicates = df_pre_dedup[dup_mask].sort_values(by=["Invoice_PI_No", "SKU_Name", "Source_File"])
+
+    if not df_duplicates.empty:
+        st.warning(
+            f"Duplicate Alert: Found {len(df_duplicates)} matching rows across Master/Uploaded files "
+            f"(same Date, Supplier, PO/Invoice No, SKU, and Quantity)."
+        )
+        with st.expander("Review Duplicate Records Before Consolidation", expanded=True):
+            st.dataframe(df_duplicates, use_container_width=True, hide_index=True)
+            dedup_action = st.radio(
+                "How should these duplicates be handled in the main table?",
+                options=[
+                    "Remove exact duplicates (Recommended)",
+                    "Keep all rows (Include duplicates)",
+                ],
+                index=0,
+                horizontal=True,
             )
+        if dedup_action == "Remove exact duplicates (Recommended)":
+            df_consolidated = df_pre_dedup.drop_duplicates(subset=dup_subset_cols, keep="first").reset_index(drop=True)
         else:
-            df_pre_dedup = df_line_items.rename(columns={"Quantity": "Quantity_Purchased"})[
-                ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "SKU_Name", "Quantity_Purchased", "Source_File"]
-            ]
-
-        # =========================================================
-        # DUPLICATE DETECTION CHECK (Before Adding to Main Table)
-        # =========================================================
-        dup_subset_cols = ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "SKU_Name", "Quantity_Purchased"]
-        dup_mask = df_pre_dedup.duplicated(subset=dup_subset_cols, keep=False)
-        df_duplicates = df_pre_dedup[dup_mask].sort_values(by=["Invoice_PI_No", "SKU_Name", "Source_File"])
-
-        if not df_duplicates.empty:
-            st.warning(
-                f"Duplicate Alert: Found {len(df_duplicates)} matching rows across uploaded files "
-                f"(same Date, Supplier, PO/Invoice No, SKU, and Quantity)."
-            )
-            with st.expander("Review Duplicate Records Before Consolidation", expanded=True):
-                st.dataframe(df_duplicates, use_container_width=True, hide_index=True)
-                dedup_action = st.radio(
-                    "How should these duplicates be handled in the main table?",
-                    options=[
-                        "Remove exact duplicates (Recommended)",
-                        "Keep all rows (Include duplicates)",
-                    ],
-                    index=0,
-                    horizontal=True,
-                )
-            if dedup_action == "Remove exact duplicates (Recommended)":
-                df_consolidated = df_pre_dedup.drop_duplicates(subset=dup_subset_cols, keep="first").reset_index(drop=True)
-            else:
-                df_consolidated = df_pre_dedup.reset_index(drop=True)
-        else:
-            st.success("Duplicate Check Passed: No duplicate PO + Date + SKU records detected.")
             df_consolidated = df_pre_dedup.reset_index(drop=True)
+    else:
+        st.success("Duplicate Check Passed: No duplicate PO + Date + SKU records detected.")
+        df_consolidated = df_pre_dedup.reset_index(drop=True)
 
-        # Top KPIs
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Files Processed", len(all_dfs))
-        c2.metric("Suppliers", df_consolidated["Supplier_Name"].nunique())
-        c3.metric("Unique SKUs", df_consolidated["SKU_Name"].nunique())
-        c4.metric("Total Quantity", f"{int(df_consolidated['Quantity_Purchased'].sum()):,}")
+    # Top KPIs
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Total POs / Invoices", df_consolidated["Invoice_PI_No"].nunique())
+    c2.metric("Suppliers", df_consolidated["Supplier_Name"].nunique())
+    c3.metric("Unique SKUs", df_consolidated["SKU_Name"].nunique())
+    c4.metric("Total Quantity", f"{int(df_consolidated['Quantity_Purchased'].sum()):,}")
 
-        st.divider()
+    st.divider()
 
-        # =========================================================
-        # SECTION 1: Consolidated Purchase Table + Search Box
-        # =========================================================
-        st.subheader("1. Consolidated Purchase Data")
-        search_query = st.text_input(
-            "Search table (by SKU Name, Supplier, PO/Invoice No, Date, or File Name)",
-            placeholder="Type keyword to filter...",
-        ).strip()
+    # =========================================================
+    # SECTION 1: Consolidated Master Purchase Table + Search Box
+    # =========================================================
+    st.subheader("1. Consolidated Purchase Master Table")
+    search_query = st.text_input(
+        "Search table (by SKU Name, Supplier, PO/Invoice No, Date, or File Name)",
+        placeholder="Type keyword to filter...",
+    ).strip()
 
-        if search_query:
-            mask = (
-                df_consolidated["SKU_Name"].astype(str).str.contains(search_query, case=False, na=False)
-                | df_consolidated["Supplier_Name"].astype(str).str.contains(search_query, case=False, na=False)
-                | df_consolidated["Invoice_PI_No"].astype(str).str.contains(search_query, case=False, na=False)
-                | df_consolidated["Purchase_Date"].astype(str).str.contains(search_query, case=False, na=False)
-                | df_consolidated["Source_File"].astype(str).str.contains(search_query, case=False, na=False)
-            )
-            df_display = df_consolidated[mask]
-            st.caption(f"Showing {len(df_display)} of {len(df_consolidated)} rows matching '{search_query}'")
+    if search_query:
+        mask = (
+            df_consolidated["SKU_Name"].astype(str).str.contains(search_query, case=False, na=False)
+            | df_consolidated["Supplier_Name"].astype(str).str.contains(search_query, case=False, na=False)
+            | df_consolidated["Invoice_PI_No"].astype(str).str.contains(search_query, case=False, na=False)
+            | df_consolidated["Purchase_Date"].astype(str).str.contains(search_query, case=False, na=False)
+            | df_consolidated["Source_File"].astype(str).str.contains(search_query, case=False, na=False)
+        )
+        df_display = df_consolidated[mask]
+        st.caption(f"Showing {len(df_display)} of {len(df_consolidated)} rows matching '{search_query}'")
+    else:
+        df_display = df_consolidated
+
+    st.dataframe(df_display, use_container_width=True, hide_index=True)
+
+    # Build PO Summary & Co-Order DataFrames for downstream sections & export
+    df_po_summary = (
+        df_consolidated.groupby(
+            ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "Source_File"],
+            dropna=False,
+            as_index=False,
+        )
+        .agg(
+            Unique_SKUs=("SKU_Name", "nunique"),
+            Total_Quantity=("Quantity_Purchased", "sum"),
+        )
+        .sort_values(by=["Purchase_Date", "Supplier_Name"], ascending=[True, True])
+    )
+    df_co_orders, total_shipments_count = compute_co_ordered_skus(df_consolidated)
+
+    # Download Buttons (Updated Master File)
+    col_dl1, col_dl2 = st.columns(2)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+
+    excel_data = to_excel_bytes(df_display, df_po_summary, df_co_orders)
+    col_dl1.download_button(
+        label="Download Updated Master Excel (.xlsx)",
+        data=excel_data,
+        file_name=f"Master_Consolidated_Shipments_{timestamp}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+    )
+
+    csv_data = df_display.to_csv(index=False).encode("utf-8")
+    col_dl2.download_button(
+        label="Download Updated Master CSV (.csv)",
+        data=csv_data,
+        file_name=f"Master_Consolidated_Shipments_{timestamp}.csv",
+        mime="text/csv",
+    )
+
+    st.divider()
+
+    # =========================================================
+    # SECTION 2: PO Receipt Schedule (Company & Time Period Filters + Chart)
+    # =========================================================
+    st.subheader("2. PO / Shipment Receipt Log by Company & Date")
+
+    all_suppliers = sorted(df_po_summary["Supplier_Name"].dropna().unique().tolist())
+    parsed_dates = pd.to_datetime(df_po_summary["Purchase_Date"], errors="coerce")
+    valid_dates = parsed_dates.dropna()
+
+    col_f1, col_f2, col_f3 = st.columns([2, 2, 1])
+    selected_suppliers = col_f1.multiselect(
+        "Filter by Company / Supplier",
+        options=all_suppliers,
+        default=all_suppliers,
+    )
+
+    if not valid_dates.empty:
+        min_dt = valid_dates.min().date()
+        max_dt = valid_dates.max().date()
+        date_range = col_f2.date_input(
+            "Select Time Period (Start Date – End Date)",
+            value=(min_dt, max_dt),
+            min_value=min_dt,
+            max_value=max_dt,
+        )
+    else:
+        date_range = None
+        col_f2.info("No dated shipments available.")
+
+    include_undated = col_f3.checkbox("Include 'Undated' POs", value=True)
+
+    # Apply Company & Date Range Filters
+    df_po_filtered = df_po_summary[df_po_summary["Supplier_Name"].isin(selected_suppliers)].copy()
+    df_po_filtered["_dt"] = pd.to_datetime(df_po_filtered["Purchase_Date"], errors="coerce")
+
+    if date_range and isinstance(date_range, tuple) and len(date_range) == 2:
+        start_d, end_d = pd.to_datetime(date_range[0]), pd.to_datetime(date_range[1])
+        in_range_mask = (df_po_filtered["_dt"] >= start_d) & (df_po_filtered["_dt"] <= end_d)
+        if include_undated:
+            df_po_filtered = df_po_filtered[in_range_mask | df_po_filtered["_dt"].isna()]
         else:
-            df_display = df_consolidated
+            df_po_filtered = df_po_filtered[in_range_mask]
+    elif not include_undated:
+        df_po_filtered = df_po_filtered[df_po_filtered["_dt"].notna()]
 
-        st.dataframe(df_display, use_container_width=True, hide_index=True)
+    df_po_filtered = df_po_filtered.drop(columns=["_dt"])
+    st.dataframe(df_po_filtered, use_container_width=True, hide_index=True)
 
-        # PO Summary DataFrame (used in Section 2 and Excel export)
-        df_po_summary = (
-            df_consolidated.groupby(
-                ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "Source_File"],
-                dropna=False,
-                as_index=False,
-            )
-            .agg(
-                Unique_SKUs=("SKU_Name", "nunique"),
-                Total_Quantity=("Quantity_Purchased", "sum"),
-            )
-            .sort_values(by=["Purchase_Date", "Supplier_Name"], ascending=[True, True])
+    sec2_chart_type = st.radio(
+        "Select Chart Type (PO Receipts by Company & Date)",
+        options=["Bar Graph", "Line Graph"],
+        horizontal=True,
+        key="sec2_chart_type",
+    )
+    df_po_chart = (
+        df_po_filtered.groupby(["Purchase_Date", "Supplier_Name"], as_index=False)
+        .agg(Total_Quantity=("Total_Quantity", "sum"))
+        .sort_values("Purchase_Date")
+    )
+    render_chart(
+        df=df_po_chart,
+        x_col="Purchase_Date",
+        y_col="Total_Quantity",
+        color_col="Supplier_Name",
+        chart_type=sec2_chart_type,
+        title="Total Shipment Quantity by Date & Supplier",
+        x_label="PO / Loading Date",
+        y_label="Total Quantity Purchased",
+    )
+
+    st.divider()
+
+    # =========================================================
+    # SECTION 3: Single-SKU Purchase Breakdown by Date + Chart
+    # =========================================================
+    st.subheader("3. Single-SKU Purchase History by Date")
+    all_skus = sorted(df_consolidated["SKU_Name"].dropna().unique().tolist())
+
+    col_s3_1, col_s3_2 = st.columns([2, 1])
+    selected_single_sku = col_s3_1.selectbox(
+        "Select a SKU to view purchase quantities across dates",
+        options=all_skus,
+        index=0,
+    )
+    sec3_chart_type = col_s3_2.radio(
+        "Select Chart Type (Single SKU)",
+        options=["Bar Graph", "Line Graph"],
+        horizontal=True,
+        key="sec3_chart_type",
+    )
+
+    if selected_single_sku:
+        df_single_sku = (
+            df_consolidated[df_consolidated["SKU_Name"] == selected_single_sku]
+            .groupby(["Purchase_Date", "Supplier_Name", "Invoice_PI_No"], as_index=False)
+            .agg(Quantity_Purchased=("Quantity_Purchased", "sum"))
+            .sort_values("Purchase_Date")
         )
 
-        # Download Buttons
-        col_dl1, col_dl2 = st.columns(2)
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+        m1, m2 = st.columns(2)
+        m1.metric("Total Purchased (Selected SKU)", f"{int(df_single_sku['Quantity_Purchased'].sum()):,}")
+        m2.metric("Number of Shipments", len(df_single_sku))
 
-        excel_data = to_excel_bytes(df_display, df_po_summary, df_line_items)
-        col_dl1.download_button(
-            label="Download Excel (.xlsx)",
-            data=excel_data,
-            file_name=f"Consolidated_Shipments_{timestamp}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            type="primary",
-        )
+        st.dataframe(df_single_sku, use_container_width=True, hide_index=True)
 
-        csv_data = df_display.to_csv(index=False).encode("utf-8")
-        col_dl2.download_button(
-            label="Download CSV (.csv)",
-            data=csv_data,
-            file_name=f"Consolidated_Shipments_{timestamp}.csv",
-            mime="text/csv",
-        )
-
-        st.divider()
-
-        # =========================================================
-        # SECTION 2: PO Receipt Schedule by Company & Date + Chart
-        # =========================================================
-        st.subheader("2. PO / Shipment Receipt Log by Company & Date")
-        st.dataframe(df_po_summary, use_container_width=True, hide_index=True)
-
-        sec2_chart_type = st.radio(
-            "Select Chart Type (PO Receipts by Company & Date)",
-            options=["Bar Graph", "Line Graph"],
-            horizontal=True,
-            key="sec2_chart_type",
-        )
-        df_po_chart = (
-            df_po_summary.groupby(["Purchase_Date", "Supplier_Name"], as_index=False)
-            .agg(Total_Quantity=("Total_Quantity", "sum"))
+        df_single_chart = (
+            df_single_sku.groupby(["Purchase_Date", "Supplier_Name"], as_index=False)
+            .agg(Quantity_Purchased=("Quantity_Purchased", "sum"))
             .sort_values("Purchase_Date")
         )
         render_chart(
-            df=df_po_chart,
+            df=df_single_chart,
             x_col="Purchase_Date",
-            y_col="Total_Quantity",
+            y_col="Quantity_Purchased",
             color_col="Supplier_Name",
-            chart_type=sec2_chart_type,
-            title="Total Shipment Quantity by Date & Supplier",
-            x_label="PO / Loading Date",
-            y_label="Total Quantity Purchased",
+            chart_type=sec3_chart_type,
+            title=f"Purchase History: {selected_single_sku}",
+            x_label="Purchase / Loading Date",
+            y_label="Quantity Purchased",
         )
 
-        st.divider()
+    st.divider()
 
-        # =========================================================
-        # SECTION 3: Single-SKU Purchase Breakdown by Date + Chart
-        # =========================================================
-        st.subheader("3. Single-SKU Purchase History by Date")
-        all_skus = sorted(df_consolidated["SKU_Name"].dropna().unique().tolist())
+    # =========================================================
+    # SECTION 4: Multi-SKU Purchase Comparison Graph
+    # =========================================================
+    st.subheader("4. Multi-SKU Purchase Comparison Chart")
+    default_skus = all_skus[: min(3, len(all_skus))]
 
-        col_s3_1, col_s3_2 = st.columns([2, 1])
-        selected_single_sku = col_s3_1.selectbox(
-            "Select a SKU to view purchase quantities across dates",
-            options=all_skus,
+    col_s4_1, col_s4_2 = st.columns([2, 1])
+    selected_multi_skus = col_s4_1.multiselect(
+        "Select one or more SKUs to compare purchases over time",
+        options=all_skus,
+        default=default_skus,
+    )
+    sec4_chart_type = col_s4_2.radio(
+        "Select Chart Type (Multi-SKU Comparison)",
+        options=["Bar Graph", "Line Graph"],
+        horizontal=True,
+        key="sec4_chart_type",
+    )
+
+    if selected_multi_skus:
+        df_chart = (
+            df_consolidated[df_consolidated["SKU_Name"].isin(selected_multi_skus)]
+            .groupby(["Purchase_Date", "SKU_Name"], as_index=False)
+            .agg(Quantity_Purchased=("Quantity_Purchased", "sum"))
+            .sort_values("Purchase_Date")
+        )
+        render_chart(
+            df=df_chart,
+            x_col="Purchase_Date",
+            y_col="Quantity_Purchased",
+            color_col="SKU_Name",
+            chart_type=sec4_chart_type,
+            title="Quantity Purchased by Date & SKU",
+            x_label="Purchase / Loading Date",
+            y_label="Quantity Purchased",
+        )
+    else:
+        st.info("Select at least one SKU above to render the comparison graph.")
+
+    st.divider()
+
+    # =========================================================
+    # SECTION 5: Co-Ordered SKUs (Ordered Together in Same PO)
+    # =========================================================
+    st.subheader("5. SKUs Ordered Together (Co-Purchase Analysis)")
+    st.caption(
+        f"Analyzes which SKUs appear together within the same PO / Shipment across {total_shipments_count} total shipment(s)."
+    )
+
+    if not df_co_orders.empty:
+        col_co1, col_co2 = st.columns([2, 1])
+        co_sku_filter = col_co1.selectbox(
+            "Filter pairs by a specific SKU (or view all pairs)",
+            options=["All SKUs"] + all_skus,
             index=0,
         )
-        sec3_chart_type = col_s3_2.radio(
-            "Select Chart Type (Single SKU)",
-            options=["Bar Graph", "Line Graph"],
-            horizontal=True,
-            key="sec3_chart_type",
+        min_co_count = col_co2.number_input(
+            "Minimum Times Ordered Together",
+            min_value=1,
+            max_value=max(1, int(df_co_orders["Times_Ordered_Together"].max())),
+            value=1,
+            step=1,
         )
 
-        if selected_single_sku:
-            df_single_sku = (
-                df_consolidated[df_consolidated["SKU_Name"] == selected_single_sku]
-                .groupby(["Purchase_Date", "Supplier_Name", "Invoice_PI_No"], as_index=False)
-                .agg(Quantity_Purchased=("Quantity_Purchased", "sum"))
-                .sort_values("Purchase_Date")
-            )
+        df_co_display = df_co_orders[df_co_orders["Times_Ordered_Together"] >= min_co_count].copy()
+        if co_sku_filter != "All SKUs":
+            df_co_display = df_co_display[
+                (df_co_display["SKU_A"] == co_sku_filter) | (df_co_display["SKU_B"] == co_sku_filter)
+            ]
 
-            m1, m2 = st.columns(2)
-            m1.metric("Total Purchased (Selected SKU)", f"{int(df_single_sku['Quantity_Purchased'].sum()):,}")
-            m2.metric("Number of Shipments", len(df_single_sku))
-
-            st.dataframe(df_single_sku, use_container_width=True, hide_index=True)
-
-            df_single_chart = (
-                df_single_sku.groupby(["Purchase_Date", "Supplier_Name"], as_index=False)
-                .agg(Quantity_Purchased=("Quantity_Purchased", "sum"))
-                .sort_values("Purchase_Date")
-            )
-            render_chart(
-                df=df_single_chart,
-                x_col="Purchase_Date",
-                y_col="Quantity_Purchased",
-                color_col="Supplier_Name",
-                chart_type=sec3_chart_type,
-                title=f"Purchase History: {selected_single_sku}",
-                x_label="Purchase / Loading Date",
-                y_label="Quantity Purchased",
-            )
-
-        st.divider()
-
-        # =========================================================
-        # SECTION 4: Multi-SKU Purchase Comparison Graph
-        # =========================================================
-        st.subheader("4. Multi-SKU Purchase Comparison Chart")
-        default_skus = all_skus[: min(3, len(all_skus))]
-
-        col_s4_1, col_s4_2 = st.columns([2, 1])
-        selected_multi_skus = col_s4_1.multiselect(
-            "Select one or more SKUs to compare purchases over time",
-            options=all_skus,
-            default=default_skus,
-        )
-        sec4_chart_type = col_s4_2.radio(
-            "Select Chart Type (Multi-SKU Comparison)",
-            options=["Bar Graph", "Line Graph"],
-            horizontal=True,
-            key="sec4_chart_type",
-        )
-
-        if selected_multi_skus:
-            df_chart = (
-                df_consolidated[df_consolidated["SKU_Name"].isin(selected_multi_skus)]
-                .groupby(["Purchase_Date", "SKU_Name"], as_index=False)
-                .agg(Quantity_Purchased=("Quantity_Purchased", "sum"))
-                .sort_values("Purchase_Date")
-            )
-            render_chart(
-                df=df_chart,
-                x_col="Purchase_Date",
-                y_col="Quantity_Purchased",
-                color_col="SKU_Name",
-                chart_type=sec4_chart_type,
-                title="Quantity Purchased by Date & SKU",
-                x_label="Purchase / Loading Date",
-                y_label="Quantity Purchased",
-            )
-        else:
-            st.info("Select at least one SKU above to render the comparison graph.")
+        st.dataframe(df_co_display, use_container_width=True, hide_index=True)
+    else:
+        st.info("Need at least one multi-SKU shipment to identify co-ordered item pairs.")
 
 else:
-    st.info("Upload one or more `.xlsx` or `.xls` packing lists above to begin.")
+    st.info("Upload an existing Master List (optional) and/or new `.xlsx` or `.xls` packing lists above to begin.")
