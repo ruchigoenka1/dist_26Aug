@@ -3,6 +3,7 @@ import re
 from datetime import datetime
 import openpyxl
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 st.set_page_config(page_title="Shipment Purchase Consolidator", layout="wide")
@@ -19,15 +20,12 @@ st.markdown(
 
 st.title("Shipment Packing List Consolidator")
 st.caption(
-    "Upload supplier packing lists (.xlsx or .xls) to extract SKU names, quantities, dates, and supplier names without images."
+    "Upload supplier packing lists (.xlsx or .xls) to consolidate SKUs, track PO dates by supplier, and analyze SKU purchase trends."
 )
 
 
 def normalize_workbook_to_grids(uploaded_file):
-    """
-    Converts both .xlsx (openpyxl) and .xls (xlrd) files into a unified list of
-    (sheet_name, 2D_grid, merged_ranges) tuples without loading embedded images.
-    """
+    """Converts .xlsx and .xls files into a unified (sheet_name, grid, merged_ranges) structure without images."""
     file_name = uploaded_file.name
     ext = file_name.lower().rsplit(".", 1)[-1]
     sheets_data = []
@@ -57,7 +55,7 @@ def normalize_workbook_to_grids(uploaded_file):
 
 
 def extract_metadata(grid, file_name):
-    """Extracts Supplier Name, Invoice/PI Number, and Purchase Date from header rows or filename."""
+    """Extracts Supplier Name, PO/Invoice/PI Number, and Purchase Date from header rows, shipping marks, or filename."""
     supplier_name = ""
     doc_ref = ""
     purchase_date = None
@@ -73,7 +71,7 @@ def extract_metadata(grid, file_name):
         if not non_empty:
             continue
 
-        # 1. Supplier Name from top 8 rows (letterhead)
+        # 1. Supplier Name from top 8 letterhead rows
         if not supplier_name and r_idx < 8:
             for cell_str in non_empty:
                 upper_check = cell_str.upper()
@@ -87,23 +85,22 @@ def extract_metadata(grid, file_name):
                     supplier_name = re.sub(r"\s+", " ", m_comp.group(1)).strip(" ,.-")
                     break
 
-        # 2. Invoice / PI Ref & Date across cells
+        # 2. Invoice / PI / PO Ref & Date across cells
         for c_idx, val in enumerate(row):
             if val is None:
                 continue
             s = str(val).strip()
             s_upper = s.upper()
 
-            # Document Reference (PI No / Invoice No)
             if not doc_ref:
                 m_ref = re.search(
-                    r"(?:PI\s*NO|INVOICE\s*NO|INV\s*NO|CONTRACT\s*NO)\.?\s*[:\-]?\s*([A-Za-z0-9\-_/]+)",
+                    r"(?:PI\s*NO|INVOICE\s*NO|INV\s*NO|PO\s*NO|CONTRACT\s*NO)\.?\s*[:\-]?\s*([A-Za-z0-9\-_/]+)",
                     s,
                     re.IGNORECASE,
                 )
                 if m_ref and "#REF!" not in m_ref.group(1).upper():
                     doc_ref = m_ref.group(1).strip()
-                elif re.fullmatch(r"(?:PI|INVOICE|INV|CONTRACT)\s*NO\.?\s*[:\-]?", s_upper):
+                elif re.fullmatch(r"(?:PI|INVOICE|INV|PO|CONTRACT)\s*NO\.?\s*[:\-]?", s_upper):
                     for next_c in range(c_idx + 1, min(c_idx + 5, len(row))):
                         nxt = row[next_c]
                         if nxt is not None and str(nxt).strip():
@@ -111,14 +108,17 @@ def extract_metadata(grid, file_name):
                             if "#REF!" not in cand.upper():
                                 doc_ref = cand
                             break
+                elif "PACKING LIST" in s_upper:
+                    m_title_ref = re.search(r"([A-Z]{1,4}\d{3,}[\-\w]*)", s_upper)
+                    if m_title_ref:
+                        doc_ref = m_title_ref.group(1)
 
-            # Purchase / Loading Date
             if not purchase_date:
                 if hasattr(val, "strftime"):
                     purchase_date = val.strftime("%Y-%m-%d")
                 else:
                     m_date = re.search(
-                        r"(?:LOADING\s*DATE|INVOICE\s*DATE|DATE)\s*[:\-]?\s*(\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}|\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4})",
+                        r"(?:LOADING\s*DATE|INVOICE\s*DATE|PO\s*DATE|DATE)\s*[:\-]?\s*(\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}|\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4})",
                         s,
                         re.IGNORECASE,
                     )
@@ -128,7 +128,7 @@ def extract_metadata(grid, file_name):
                             purchase_date = pd.to_datetime(raw_d).strftime("%Y-%m-%d")
                         except Exception:
                             purchase_date = raw_d
-                    elif re.fullmatch(r"(?:LOADING\s*DATE|INVOICE\s*DATE|DATE)\s*[:\-]?", s_upper):
+                    elif re.fullmatch(r"(?:LOADING\s*DATE|INVOICE\s*DATE|PO\s*DATE|DATE)\s*[:\-]?", s_upper):
                         for next_c in range(c_idx + 1, min(c_idx + 5, len(row))):
                             nxt = row[next_c]
                             if nxt is not None:
@@ -146,9 +146,13 @@ def extract_metadata(grid, file_name):
     # 3. Filename Fallbacks
     base_name = file_name.rsplit(".", 1)[0]
     if not doc_ref:
-        fn_ref = re.match(r"^([A-Za-z0-9\-_]+)", base_name)
+        fn_ref = re.search(r"([A-Z]{1,4}\d{3,}[\-\w]*)", base_name, re.IGNORECASE)
         if fn_ref:
             doc_ref = fn_ref.group(1)
+        else:
+            fn_first = re.match(r"^([A-Za-z0-9\-_]+)", base_name)
+            if fn_first:
+                doc_ref = fn_first.group(1)
 
     if not supplier_name:
         fn_sup = re.search(
@@ -157,7 +161,22 @@ def extract_metadata(grid, file_name):
             re.IGNORECASE,
         )
         if fn_sup:
-            supplier_name = fn_sup.group(1).strip(" -_")
+            cand_sup = fn_sup.group(1).strip(" -_")
+            if not re.fullmatch(r"[A-Z]{1,4}\d{3,}[\-\w]*", cand_sup, re.IGNORECASE):
+                supplier_name = cand_sup
+
+    # 4. Shipping Mark (唛头) Fallback (e.g., "W2673 OREZEN\nMODEL:...")
+    if not supplier_name:
+        for r_idx in range(min(15, len(grid))):
+            for val in grid[r_idx]:
+                if val is not None and "MODEL:" in str(val).upper():
+                    first_line = str(val).splitlines()[0].strip()
+                    cleaned = re.sub(r"^[A-Z0-9\-_]+\s+", "", first_line).strip()
+                    if cleaned:
+                        supplier_name = cleaned
+                        break
+            if supplier_name:
+                break
 
     if not purchase_date:
         fn_date = re.search(r"(\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2})", base_name)
@@ -167,11 +186,11 @@ def extract_metadata(grid, file_name):
             except Exception:
                 purchase_date = fn_date.group(1)
 
-    return supplier_name or "Unknown", doc_ref, purchase_date
+    return supplier_name or "Unknown", doc_ref, purchase_date or "Undated"
 
 
 def parse_packing_list(uploaded_file):
-    """Parses line items across multiple packing list formats."""
+    """Parses line items across all supported packing list formats."""
     file_name = uploaded_file.name
     sheets_data = normalize_workbook_to_grids(uploaded_file)
     records = []
@@ -179,7 +198,6 @@ def parse_packing_list(uploaded_file):
     for sheet_name, grid, merged_ranges in sheets_data:
         supplier, doc_ref, p_date = extract_metadata(grid, file_name)
 
-        # Locate Header Row
         header_idx = None
         col_map = {}
 
@@ -195,13 +213,15 @@ def parse_packing_list(uploaded_file):
             for c_idx, cell_txt in enumerate(norm_cells):
                 if not cell_txt:
                     continue
-                if any(
-                    k in cell_txt
-                    for k in ["description", "model name", "english model", "sku", "item name", "product", "particulars"]
+                if (
+                    any(
+                        k in cell_txt
+                        for k in ["description", "model name", "english model", "sku", "item name", "product", "particulars"]
+                    )
+                    or cell_txt == "model"
                 ):
                     desc_col = c_idx
 
-                # Match 'qty', 'total qty', '总只数 qty', 'quantity', 'pcs' (exclude 'qty/ctn' or 'pcs/ctn')
                 if (
                     re.search(r"(?:^|\b|\s)(?:total\s*)?(?:qty|quantity|pcs)(?:\b|$)", cell_txt)
                     and "/ctn" not in cell_txt
@@ -217,8 +237,17 @@ def parse_packing_list(uploaded_file):
         if header_idx is None:
             continue
 
+        # Handle two-row sub-headers (e.g., MODEL -> ENGLISH | 中文)
+        start_data_row = header_idx + 1
+        if start_data_row < len(grid):
+            sub_row = [str(v).strip().lower() if v is not None else "" for v in grid[start_data_row]]
+            if any(k in sub_row for k in ["english", "中文", "pcs", "cm"]):
+                if "english" in sub_row:
+                    col_map["description"] = sub_row.index("english")
+                start_data_row += 1
+
         current_desc = None
-        for r_idx in range(header_idx + 1, len(grid)):
+        for r_idx in range(start_data_row, len(grid)):
             row = grid[r_idx]
             desc_val = row[col_map["description"]] if col_map["description"] < len(row) else None
             qty_val = row[col_map["qty"]] if col_map["qty"] < len(row) else None
@@ -232,9 +261,11 @@ def parse_packing_list(uploaded_file):
                 except ValueError:
                     qty_num = None
 
-            # Stop at Grand Total / 合计 footer rows
+            # Stop at Grand Total / TOTAL / 合计 rows
             row_joined_upper = " ".join(str(v).upper() for v in row if v is not None)
-            if any(t in row_joined_upper for t in ["GRAND TOTAL", "合计", "TOTAL：", "TOTAL:"]):
+            if any(t in row_joined_upper for t in ["GRAND TOTAL", "合计", "TOTAL：", "TOTAL:"]) or re.search(
+                r"(?:^|\s)TOTAL(?:\s|$)", row_joined_upper
+            ):
                 break
 
             is_merged_cont = any(
@@ -265,16 +296,17 @@ def parse_packing_list(uploaded_file):
     return pd.DataFrame(records)
 
 
-def to_excel_bytes(df_consolidated, df_line_items):
-    """Creates a clean, image-free Excel file with summary and line-level tabs."""
+def to_excel_bytes(df_consolidated, df_po_summary, df_line_items):
+    """Exports Consolidated SKUs, PO Receipt Summary, and Line Items to an image-free Excel workbook."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_consolidated.to_excel(writer, index=False, sheet_name="Consolidated_Purchases")
+        df_po_summary.to_excel(writer, index=False, sheet_name="PO_By_Supplier_Date")
         df_line_items.to_excel(writer, index=False, sheet_name="Extracted_Line_Items")
     return output.getvalue()
 
 
-# --- UI Layout ---
+# --- Upload Section ---
 uploaded_files = st.file_uploader(
     "Upload Shipment Packing Lists (.xlsx, .xls)",
     type=["xlsx", "xls"],
@@ -320,19 +352,22 @@ if uploaded_files:
                 ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "SKU_Name", "Quantity_Purchased", "Source_File"]
             ]
 
-        # Summary Metrics
+        # Top KPIs
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Files Processed", len(all_dfs))
         c2.metric("Suppliers", df_consolidated["Supplier_Name"].nunique())
         c3.metric("Unique SKUs", df_consolidated["SKU_Name"].nunique())
         c4.metric("Total Quantity", f"{int(df_consolidated['Quantity_Purchased'].sum()):,}")
 
-        st.subheader("Consolidated Purchase Data")
+        st.divider()
 
-        # Search Box above the table
+        # =========================================================
+        # SECTION 1: Consolidated Purchase Table + Search Box
+        # =========================================================
+        st.subheader("1. Consolidated Purchase Data")
         search_query = st.text_input(
-            "Search table (by SKU Name, Supplier, Invoice/PI No, or File Name)",
-            placeholder="Type to filter rows...",
+            "Search table (by SKU Name, Supplier, PO/Invoice No, Date, or File Name)",
+            placeholder="Type keyword to filter...",
         ).strip()
 
         if search_query:
@@ -340,6 +375,7 @@ if uploaded_files:
                 df_consolidated["SKU_Name"].astype(str).str.contains(search_query, case=False, na=False)
                 | df_consolidated["Supplier_Name"].astype(str).str.contains(search_query, case=False, na=False)
                 | df_consolidated["Invoice_PI_No"].astype(str).str.contains(search_query, case=False, na=False)
+                | df_consolidated["Purchase_Date"].astype(str).str.contains(search_query, case=False, na=False)
                 | df_consolidated["Source_File"].astype(str).str.contains(search_query, case=False, na=False)
             )
             df_display = df_consolidated[mask]
@@ -349,11 +385,25 @@ if uploaded_files:
 
         st.dataframe(df_display, use_container_width=True, hide_index=True)
 
+        # PO Summary DataFrame (used in Section 2 and Excel export)
+        df_po_summary = (
+            df_consolidated.groupby(
+                ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "Source_File"],
+                dropna=False,
+                as_index=False,
+            )
+            .agg(
+                Unique_SKUs=("SKU_Name", "nunique"),
+                Total_Quantity=("Quantity_Purchased", "sum"),
+            )
+            .sort_values(by=["Purchase_Date", "Supplier_Name"], ascending=[False, True])
+        )
+
         # Download Buttons
         col_dl1, col_dl2 = st.columns(2)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M")
 
-        excel_data = to_excel_bytes(df_display, df_line_items)
+        excel_data = to_excel_bytes(df_display, df_po_summary, df_line_items)
         col_dl1.download_button(
             label="Download Excel (.xlsx)",
             data=excel_data,
@@ -369,5 +419,87 @@ if uploaded_files:
             file_name=f"Consolidated_Shipments_{timestamp}.csv",
             mime="text/csv",
         )
+
+        st.divider()
+
+        # =========================================================
+        # SECTION 2: PO Receipt Schedule by Company & Date
+        # =========================================================
+        st.subheader("2. PO / Shipment Receipt Log by Company & Date")
+        st.dataframe(df_po_summary, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        # =========================================================
+        # SECTION 3: Single-SKU Purchase Breakdown by Date
+        # =========================================================
+        st.subheader("3. Single-SKU Purchase History by Date")
+        all_skus = sorted(df_consolidated["SKU_Name"].dropna().unique().tolist())
+
+        selected_single_sku = st.selectbox(
+            "Select a SKU to view purchase quantities across dates",
+            options=all_skus,
+            index=0,
+        )
+
+        if selected_single_sku:
+            df_single_sku = (
+                df_consolidated[df_consolidated["SKU_Name"] == selected_single_sku]
+                .groupby(["Purchase_Date", "Supplier_Name", "Invoice_PI_No"], as_index=False)
+                .agg(Quantity_Purchased=("Quantity_Purchased", "sum"))
+                .sort_values("Purchase_Date")
+            )
+
+            m1, m2 = st.columns(2)
+            m1.metric("Total Purchased (Selected SKU)", f"{int(df_single_sku['Quantity_Purchased'].sum()):,}")
+            m2.metric("Number of Shipments", len(df_single_sku))
+
+            st.dataframe(df_single_sku, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        # =========================================================
+        # SECTION 4: Multi-SKU Purchase Comparison Graph
+        # =========================================================
+        st.subheader("4. Multi-SKU Purchase Comparison Chart")
+        default_skus = all_skus[: min(3, len(all_skus))]
+
+        selected_multi_skus = st.multiselect(
+            "Select one or more SKUs to compare purchases over time",
+            options=all_skus,
+            default=default_skus,
+        )
+
+        if selected_multi_skus:
+            df_chart = (
+                df_consolidated[df_consolidated["SKU_Name"].isin(selected_multi_skus)]
+                .groupby(["Purchase_Date", "SKU_Name"], as_index=False)
+                .agg(Quantity_Purchased=("Quantity_Purchased", "sum"))
+                .sort_values("Purchase_Date")
+            )
+
+            fig = px.bar(
+                df_chart,
+                x="Purchase_Date",
+                y="Quantity_Purchased",
+                color="SKU_Name",
+                barmode="group",
+                text_auto=True,
+                title="Quantity Purchased by Date & SKU",
+                labels={
+                    "Purchase_Date": "Purchase / Loading Date",
+                    "Quantity_Purchased": "Quantity Purchased",
+                    "SKU_Name": "SKU Name",
+                },
+            )
+            fig.update_layout(
+                xaxis_type="category",
+                legend_title_text="SKU Name",
+                hovermode="x unified",
+            )
+            st.plotly_chart(fig, use_container_width=True)
+        else:
+            st.info("Select at least one SKU above to render the comparison graph.")
+
 else:
-    st.info("Upload one or more `.xlsx` or `.xls` packing lists above to preview, search, and download the consolidated data.")
+    st.info("Upload one or more `.xlsx` or `.xls` packing lists above to begin.")
