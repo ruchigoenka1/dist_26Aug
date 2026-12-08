@@ -33,6 +33,19 @@ REQUIRED_MASTER_COLS = [
     "Quantity_Purchased",
 ]
 
+DEFAULT_CATEGORY_RULES = [
+    ("Battery & Cordless Tools", ["battery", "charger", "cordless", "lithium", "24v", "scissors", "hedge trimmer"]),
+    ("Chainsaw Bars & Chains", ["chain", "bar cover", "guide bar", "3/8", "325", "1/4lp", "chisel"]),
+    ("Brush Cutter & Gear Heads", ["gear head", "gear case", "connector assy", "pole pipe", "trimmer head", "clutch drum", "backpack", "28mm", "26mm"]),
+    ("Tiller & Earth Auger Parts", ["tiller", "earth auger", "auger", "weeder"]),
+    ("Pumps, Sprayers & Hoses", ["water pump", "pump set", "sprayer", "hose"]),
+    ("Starter & Recoil Assemblies", ["starter", "starting door", "recoil", "pulley"]),
+    ("Carburetor & Fuel System", ["carburetor", "carburator", "fuel tank", "tank", "oil pipe", "oil seal", "air filter", "intake manifold"]),
+    ("Ignition & Electrical", ["ignition coil", "spark plug"]),
+    ("Engine Core, Gaskets & Mufflers", ["cylinder", "gasket", "muffler", "valve", "crankshaft", "engine cover", "fan cover", "clutch"]),
+    ("Safety Gear & Tyres", ["goggles", "face shield", "tire", "tyre", "tube", "rod", "extension rod"]),
+]
+
 
 def normalize_date_str(val):
     """Normalizes Excel dates and text formats like 'NOV.20.2026' or 'July.4th.2026' to YYYY-MM-DD."""
@@ -463,6 +476,80 @@ def compute_co_ordered_skus(df):
     return df_pairs, total_orders
 
 
+def classify_sku_category(sku_name, custom_rules=None):
+    """Assigns a SKU to a functional product category using custom rules first, then built-in rules."""
+    s_lower = str(sku_name).lower()
+    if custom_rules:
+        for cat_name, keywords in custom_rules:
+            if any(kw in s_lower for kw in keywords):
+                return cat_name
+    for cat_name, keywords in DEFAULT_CATEGORY_RULES:
+        if any(kw in s_lower for kw in keywords):
+            return cat_name
+    return "Other / General Spares"
+
+
+def build_co_order_clusters(df_co_orders, min_shared_shipments=1, min_jaccard_pct=0.0):
+    """
+    Groups co-ordered SKUs into connected bundle clusters based on shared shipment thresholds.
+    Returns a DataFrame summarizing each bundle cluster and its member SKUs.
+    """
+    filtered = df_co_orders[
+        (df_co_orders["Times_Ordered_Together"] >= min_shared_shipments)
+        & (df_co_orders["Common_%_of_A_or_B_Shipments"] >= min_jaccard_pct)
+    ]
+    if filtered.empty:
+        return pd.DataFrame()
+
+    adj = {}
+    pair_weights = {}
+    for _, row in filtered.iterrows():
+        a, b = row["SKU_A"], row["SKU_B"]
+        adj.setdefault(a, set()).add(b)
+        adj.setdefault(b, set()).add(a)
+        pair_weights[(a, b)] = row["Times_Ordered_Together"]
+
+    visited = set()
+    clusters = []
+    for node in sorted(adj.keys()):
+        if node in visited:
+            continue
+        comp = []
+        queue = [node]
+        visited.add(node)
+        while queue:
+            curr = queue.pop(0)
+            comp.append(curr)
+            for nxt in sorted(adj[curr]):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        clusters.append(sorted(comp))
+
+    clusters.sort(key=lambda c: (-len(c), c[0]))
+
+    cluster_rows = []
+    for idx, members in enumerate(clusters, start=1):
+        member_set = set(members)
+        internal_counts = [
+            w for (a, b), w in pair_weights.items() if a in member_set and b in member_set
+        ]
+        avg_shared = round(sum(internal_counts) / len(internal_counts), 1) if internal_counts else 0
+        max_shared = max(internal_counts) if internal_counts else 0
+
+        cluster_rows.append(
+            {
+                "Bundle_Group": f"Bundle #{idx}",
+                "SKUs_in_Bundle": len(members),
+                "Max_Shared_Shipments": max_shared,
+                "Avg_Shared_Shipments": avg_shared,
+                "Ordered_Together_SKUs": "  |  ".join(members),
+            }
+        )
+
+    return pd.DataFrame(cluster_rows)
+
+
 def style_co_order_rows(df, intensity_col="Times_Ordered_Together"):
     """Applies a row-wide background color gradient based on co-occurrence frequency."""
     if df.empty:
@@ -482,14 +569,17 @@ def style_co_order_rows(df, intensity_col="Times_Ordered_Together"):
         bg_color = f"rgba(30, 136, 229, {alpha})"
         return [f"background-color: {bg_color};"] * len(row)
 
-    return df.style.apply(highlight_row, axis=1).format(
-        {
-            "Common_%_of_Total_Shipments": "{:.1f}%",
-            "Common_%_of_A_or_B_Shipments": "{:.1f}%",
-            "If_SKU_A_Then_B_%": "{:.1f}%",
-            "If_SKU_B_Then_A_%": "{:.1f}%",
-        }
-    )
+    fmt_map = {
+        col: "{:.1f}%"
+        for col in [
+            "Common_%_of_Total_Shipments",
+            "Common_%_of_A_or_B_Shipments",
+            "If_SKU_A_Then_B_%",
+            "If_SKU_B_Then_A_%",
+        ]
+        if col in df.columns
+    }
+    return df.style.apply(highlight_row, axis=1).format(fmt_map)
 
 
 def render_chart(df, x_col, y_col, color_col, chart_type, title, x_label, y_label):
@@ -530,14 +620,16 @@ def render_chart(df, x_col, y_col, color_col, chart_type, title, x_label, y_labe
     st.plotly_chart(fig, use_container_width=True)
 
 
-def to_excel_bytes(df_consolidated, df_po_summary, df_co_orders):
-    """Exports Master Consolidated Purchases, PO Receipt Log, and Co-Ordered SKUs to an image-free Excel workbook."""
+def to_excel_bytes(df_consolidated, df_po_summary, df_co_orders, df_cat_summary=None):
+    """Exports Master Consolidated Purchases, PO Receipt Log, Co-Ordered SKUs, and Categories to an image-free Excel workbook."""
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         df_consolidated.to_excel(writer, index=False, sheet_name="Consolidated_Purchases")
         df_po_summary.to_excel(writer, index=False, sheet_name="PO_By_Supplier_Date")
         if not df_co_orders.empty:
             df_co_orders.to_excel(writer, index=False, sheet_name="Co_Ordered_SKUs")
+        if df_cat_summary is not None and not df_cat_summary.empty:
+            df_cat_summary.to_excel(writer, index=False, sheet_name="SKUs_By_Category")
     return output.getvalue()
 
 
@@ -671,7 +763,7 @@ if combined_frames:
 
     st.dataframe(df_display, use_container_width=True, hide_index=True)
 
-    # Build PO Summary & Co-Order DataFrames for downstream sections & export
+    # Build PO Summary, Co-Order DataFrame, and Category Summary for downstream sections & export
     df_po_summary = (
         df_consolidated.groupby(
             ["Purchase_Date", "Supplier_Name", "Invoice_PI_No", "Source_File"],
@@ -686,11 +778,21 @@ if combined_frames:
     )
     df_co_orders, total_shipments_count = compute_co_ordered_skus(df_consolidated)
 
+    df_default_cat = df_consolidated.copy()
+    df_default_cat["Category"] = df_default_cat["SKU_Name"].apply(classify_sku_category)
+    df_default_cat_summary = (
+        df_default_cat.groupby(["Category", "SKU_Name"], as_index=False)
+        .agg(
+            Total_Qty_Purchased=("Quantity_Purchased", "sum"),
+            Suppliers=("Supplier_Name", lambda s: ", ".join(sorted(set(s)))),
+        )
+    )
+
     # Download Buttons (Updated Master File)
     col_dl1, col_dl2 = st.columns(2)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
 
-    excel_data = to_excel_bytes(df_display, df_po_summary, df_co_orders)
+    excel_data = to_excel_bytes(df_display, df_po_summary, df_co_orders, df_default_cat_summary)
     col_dl1.download_button(
         label="Download Updated Master Excel (.xlsx)",
         data=excel_data,
@@ -1003,6 +1105,168 @@ if combined_frames:
             st.info("Select at least 2 SKUs to render the co-occurrence heatmap.")
     else:
         st.info("Need at least one multi-SKU shipment to identify co-ordered item pairs.")
+
+    st.divider()
+
+    # =========================================================
+    # SECTION 6: Categorize Co-Ordered Items (Category & Bundle Tables)
+    # =========================================================
+    st.subheader("6. Categorized Co-Ordered Items (Category & Bundle Tables)")
+    st.caption(
+        "Groups co-ordered items into functional product categories and connected order bundles so you can plan container/PO consolidation by category."
+    )
+
+    with st.expander("Customize Category Keyword Rules (Optional)", expanded=False):
+        st.markdown(
+            "Define custom categories using `Category Name: keyword1, keyword2` (one per line). "
+            "Custom rules take priority over built-in categories."
+        )
+        custom_rules_text = st.text_area(
+            "Custom Category Rules",
+            value="",
+            placeholder="Example:\nHedge Trimmers: hedge trimmer, blade\nChainsaw Spares: chain, bar cover, sprocket",
+            height=110,
+        )
+
+    parsed_custom_rules = []
+    if custom_rules_text.strip():
+        for line in custom_rules_text.strip().splitlines():
+            if ":" in line:
+                cat_label, kw_str = line.split(":", 1)
+                kws = [k.strip().lower() for k in kw_str.split(",") if k.strip()]
+                if cat_label.strip() and kws:
+                    parsed_custom_rules.append((cat_label.strip(), kws))
+
+    df_cat_work = df_consolidated.copy()
+    df_cat_work["Category"] = df_cat_work["SKU_Name"].apply(
+        lambda x: classify_sku_category(x, parsed_custom_rules)
+    )
+    df_cat_work["Order_Key"] = (
+        df_cat_work["Supplier_Name"].astype(str)
+        + " | "
+        + df_cat_work["Invoice_PI_No"].astype(str)
+        + " | "
+        + df_cat_work["Purchase_Date"].astype(str)
+    )
+
+    tab_cat_pairs, tab_cat_items, tab_bundles = st.tabs(
+        [
+            "A. Categories Ordered Together",
+            "B. SKUs Grouped by Category",
+            "C. Co-Ordered SKU Bundles (Clusters)",
+        ]
+    )
+
+    # --- TAB A: Category-to-Category Co-Occurrence Table ---
+    with tab_cat_pairs:
+        cat_baskets = df_cat_work.groupby("Order_Key")["Category"].apply(lambda s: sorted(set(s)))
+        cat_pair_counts = Counter()
+        cat_single_counts = Counter()
+
+        for basket in cat_baskets:
+            for c in basket:
+                cat_single_counts[c] += 1
+            if len(basket) >= 2:
+                for c_a, c_b in combinations(basket, 2):
+                    cat_pair_counts[(c_a, c_b)] += 1
+
+        if cat_pair_counts:
+            cat_rows = []
+            for (c_a, c_b), cnt in cat_pair_counts.items():
+                cat_rows.append(
+                    {
+                        "Category_A": c_a,
+                        "Category_B": c_b,
+                        "Shipments_Ordered_Together": cnt,
+                        "Category_A_Shipments": cat_single_counts[c_a],
+                        "Category_B_Shipments": cat_single_counts[c_b],
+                        "Total_Shipments": len(cat_baskets),
+                        "Common_%_of_Total_Shipments": round((cnt / len(cat_baskets)) * 100, 1),
+                    }
+                )
+            df_cat_pairs = pd.DataFrame(cat_rows).sort_values(
+                by=["Shipments_Ordered_Together", "Common_%_of_Total_Shipments"], ascending=[False, False]
+            )
+            st.dataframe(
+                style_co_order_rows(df_cat_pairs, intensity_col="Shipments_Ordered_Together"),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            st.info("No multi-category shipments found in the current dataset.")
+
+    # --- TAB B: SKU Breakdown Inside Each Category ---
+    with tab_cat_items:
+        selected_cat_view = st.selectbox(
+            "Select Category to inspect its SKUs & co-order activity",
+            options=["All Categories"] + sorted(df_cat_work["Category"].unique().tolist()),
+        )
+        df_cat_sku_summary = (
+            df_cat_work.groupby(["Category", "SKU_Name"], as_index=False)
+            .agg(
+                Shipments_Ordered=("Order_Key", "nunique"),
+                Total_Qty_Purchased=("Quantity_Purchased", "sum"),
+                Suppliers=("Supplier_Name", lambda s: ", ".join(sorted(set(s)))),
+            )
+            .sort_values(by=["Category", "Shipments_Ordered", "Total_Qty_Purchased"], ascending=[True, False, False])
+        )
+        if selected_cat_view != "All Categories":
+            df_cat_sku_summary = df_cat_sku_summary[df_cat_sku_summary["Category"] == selected_cat_view]
+
+        st.dataframe(df_cat_sku_summary, use_container_width=True, hide_index=True)
+
+    # --- TAB C: Connected Co-Order Bundle Clusters ---
+    with tab_bundles:
+        if not df_co_orders.empty:
+            col_b1, col_b2 = st.columns(2)
+            max_shared_val = max(1, int(df_co_orders["Times_Ordered_Together"].max()))
+            b_min_shared = col_b1.number_input(
+                "Minimum Shared Shipments to Group SKUs",
+                min_value=1,
+                max_value=max_shared_val,
+                value=1,
+                step=1,
+                key="bundle_min_shared",
+            )
+            b_min_jaccard = col_b2.slider(
+                "Minimum Pair Affinity (% of A or B Shipments)",
+                min_value=0,
+                max_value=100,
+                value=0,
+                step=5,
+                key="bundle_min_jaccard",
+            )
+
+            df_bundles = build_co_order_clusters(
+                df_co_orders,
+                min_shared_shipments=b_min_shared,
+                min_jaccard_pct=float(b_min_jaccard),
+            )
+            if not df_bundles.empty:
+                st.dataframe(df_bundles, use_container_width=True, hide_index=True)
+
+                selected_bundle = st.selectbox(
+                    "Inspect individual SKUs inside a Bundle",
+                    options=df_bundles["Bundle_Group"].tolist(),
+                )
+                bundle_row = df_bundles[df_bundles["Bundle_Group"] == selected_bundle].iloc[0]
+                bundle_members = [m.strip() for m in bundle_row["Ordered_Together_SKUs"].split("|")]
+
+                df_bundle_detail = (
+                    df_cat_work[df_cat_work["SKU_Name"].isin(bundle_members)]
+                    .groupby(["Category", "SKU_Name"], as_index=False)
+                    .agg(
+                        Shipments_Count=("Order_Key", "nunique"),
+                        Total_Quantity=("Quantity_Purchased", "sum"),
+                        Suppliers=("Supplier_Name", lambda s: ", ".join(sorted(set(s)))),
+                    )
+                    .sort_values(by=["Category", "Total_Quantity"], ascending=[True, False])
+                )
+                st.dataframe(df_bundle_detail, use_container_width=True, hide_index=True)
+            else:
+                st.info("No SKU bundles match the selected threshold. Lower the minimum shared shipments or affinity slider.")
+        else:
+            st.info("Need at least one multi-SKU shipment to generate co-ordered bundles.")
 
 else:
     st.info("Upload new `.xlsx` or `.xls` packing lists and/or an existing Master List above to begin.")
