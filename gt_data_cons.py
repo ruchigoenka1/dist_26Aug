@@ -399,7 +399,10 @@ def parse_packing_list(uploaded_file):
 
 
 def compute_co_ordered_skus(df):
-    """Computes pairwise co-occurrence statistics for SKUs ordered together in the same PO/shipment."""
+    """
+    Computes pairwise co-occurrence statistics for SKUs ordered together in the same PO/shipment,
+    including individual SKU shipment counts and % of common shipments out of total shipments.
+    """
     df_work = df.copy()
     df_work["Order_Key"] = (
         df_work["Supplier_Name"].astype(str)
@@ -427,16 +430,25 @@ def compute_co_ordered_skus(df):
 
     rows = []
     for (sku_a, sku_b), count in pair_freq.items():
-        support_pct = round((count / total_orders) * 100, 1)
-        conf_a_to_b = round((count / sku_freq[sku_a]) * 100, 1)
-        conf_b_to_a = round((count / sku_freq[sku_b]) * 100, 1)
+        freq_a = sku_freq[sku_a]
+        freq_b = sku_freq[sku_b]
+        union_ab = freq_a + freq_b - count
+
+        common_pct_total = round((count / total_orders) * 100, 1)
+        common_pct_pair_union = round((count / union_ab) * 100, 1) if union_ab > 0 else 0.0
+        conf_a_to_b = round((count / freq_a) * 100, 1)
+        conf_b_to_a = round((count / freq_b) * 100, 1)
+
         rows.append(
             {
                 "SKU_A": sku_a,
                 "SKU_B": sku_b,
                 "Times_Ordered_Together": count,
-                "Total_Shipments_Analyzed": total_orders,
-                "Co_Order_Rate_%": support_pct,
+                "SKU_A_Shipments": freq_a,
+                "SKU_B_Shipments": freq_b,
+                "Total_Shipments": total_orders,
+                "Common_%_of_Total_Shipments": common_pct_total,
+                "Common_%_of_A_or_B_Shipments": common_pct_pair_union,
                 "If_SKU_A_Then_B_%": conf_a_to_b,
                 "If_SKU_B_Then_A_%": conf_b_to_a,
             }
@@ -446,7 +458,7 @@ def compute_co_ordered_skus(df):
         return pd.DataFrame(), total_orders
 
     df_pairs = pd.DataFrame(rows).sort_values(
-        by=["Times_Ordered_Together", "Co_Order_Rate_%"], ascending=[False, False]
+        by=["Times_Ordered_Together", "Common_%_of_Total_Shipments"], ascending=[False, False]
     )
     return df_pairs, total_orders
 
@@ -472,7 +484,8 @@ def style_co_order_rows(df, intensity_col="Times_Ordered_Together"):
 
     return df.style.apply(highlight_row, axis=1).format(
         {
-            "Co_Order_Rate_%": "{:.1f}%",
+            "Common_%_of_Total_Shipments": "{:.1f}%",
+            "Common_%_of_A_or_B_Shipments": "{:.1f}%",
             "If_SKU_A_Then_B_%": "{:.1f}%",
             "If_SKU_B_Then_A_%": "{:.1f}%",
         }
@@ -864,8 +877,8 @@ if combined_frames:
     # =========================================================
     st.subheader("5. SKUs Ordered Together (Co-Purchase Analysis & Heatmap)")
     st.caption(
-        f"Analyzes which SKUs appear together within the same PO / Shipment across {total_shipments_count} total shipment(s). "
-        "Row shading intensity scales with co-occurrence frequency."
+        f"Analyzes individual SKU shipment counts and co-occurrence across {total_shipments_count} total shipment(s). "
+        "Row shading intensity scales with how many times the pair was ordered together."
     )
 
     if not df_co_orders.empty:
@@ -936,7 +949,7 @@ if combined_frames:
 
         hm_metric = col_hm3.radio(
             "Heatmap Metric",
-            options=["Shared Shipments (Count)", "Co-Order Rate (% of Shipments)"],
+            options=["Shared Shipments (Count)", "Common % of Total Shipments"],
             horizontal=False,
         )
 
@@ -950,7 +963,7 @@ if combined_frames:
                     val = (
                         row["Times_Ordered_Together"]
                         if hm_metric == "Shared Shipments (Count)"
-                        else row["Co_Order_Rate_%"]
+                        else row["Common_%_of_Total_Shipments"]
                     )
                     matrix.loc[a, b] = val
                     matrix.loc[b, a] = val
@@ -969,7 +982,7 @@ if combined_frames:
             color_label = (
                 "Shared Shipments"
                 if hm_metric == "Shared Shipments (Count)"
-                else "Co-Order Rate (%)"
+                else "Common % of Total Shipments"
             )
 
             fig_hm = px.imshow(
