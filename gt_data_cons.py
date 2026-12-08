@@ -22,7 +22,7 @@ st.markdown(
 
 st.title("Shipment Packing List Consolidator")
 st.caption(
-    "Upload a previously downloaded Master List and new supplier packing lists (.xlsx / .xls) to validate, deduplicate, consolidate, and analyze SKU co-ordering patterns."
+    "Upload new supplier packing lists (.xlsx / .xls) and an optional Master List to validate, deduplicate, consolidate, and analyze SKU co-ordering patterns."
 )
 
 REQUIRED_MASTER_COLS = [
@@ -529,24 +529,20 @@ def to_excel_bytes(df_consolidated, df_po_summary, df_co_orders):
 
 
 # =========================================================
-# UPLOAD SECTION: Master List + New Shipment Packing Lists
+# UPLOAD SECTION: Stacked Rows (Step 1: Packing Lists, Step 2: Master List)
 # =========================================================
-col_up1, col_up2 = st.columns(2)
+uploaded_files = st.file_uploader(
+    "Step 1: Upload New Shipment Packing Lists (.xlsx, .xls)",
+    type=["xlsx", "xls"],
+    accept_multiple_files=True,
+)
 
-with col_up1:
-    master_file = st.file_uploader(
-        "Step 1 (Optional): Upload Existing Master List (.xlsx or .csv)",
-        type=["xlsx", "csv"],
-        accept_multiple_files=False,
-        help="Upload a previously downloaded Consolidated Shipments file to append new data onto it.",
-    )
-
-with col_up2:
-    uploaded_files = st.file_uploader(
-        "Step 2: Upload New Shipment Packing Lists (.xlsx, .xls)",
-        type=["xlsx", "xls"],
-        accept_multiple_files=True,
-    )
+master_file = st.file_uploader(
+    "Step 2 (Optional): Upload Existing Master List (.xlsx or .csv)",
+    type=["xlsx", "csv"],
+    accept_multiple_files=False,
+    help="Upload a previously downloaded Consolidated Shipments file to append new data onto it.",
+)
 
 aggregate_multi_carton = st.checkbox(
     "Combine split-carton rows within the same file into a single row per SKU",
@@ -996,4 +992,4 @@ if combined_frames:
         st.info("Need at least one multi-SKU shipment to identify co-ordered item pairs.")
 
 else:
-    st.info("Upload an existing Master List (optional) and/or new `.xlsx` or `.xls` packing lists above to begin.")
+    st.info("Upload new `.xlsx` or `.xls` packing lists and/or an existing Master List above to begin.")
