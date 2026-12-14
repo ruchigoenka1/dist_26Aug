@@ -24,7 +24,7 @@ def style_plotly_fig(fig):
         ),
         margin=dict(l=20, r=20, t=40, b=20)
     )
-    fig.update_xaxes(showline=True, linewidth=1, linecolor='gray', gridcolor='#2b2b2b')
+    fig.update_xaxes(showline=True, linewidth=1, linecolor='gray', gridcolor='#2b2b2b', rangemode="tozero")
     fig.update_yaxes(showline=True, linewidth=1, linecolor='gray', gridcolor='#2b2b2b', rangemode="tozero")
     return fig
 
@@ -44,48 +44,170 @@ def generate_sample_template():
     return output.getvalue()
 
 
-def prepare_daily_series(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Normalizes uploaded ledger data into a continuous daily time series
-    so zero-sale calendar days are properly accounted for in daily averages & COV.
-    """
-    df = df.copy()
-    df.columns = [c.strip() for c in df.columns]
-    df["Date"] = pd.to_datetime(df["Date"])
-    df = df.sort_values("Date")
+def render_daily_demand_analysis(daily_demand: pd.Series, key_prefix: str = "eoq"):
+    """Collapsible Daily Demand Analysis section ported from demand_analysis."""
+    if len(daily_demand) == 0:
+        st.warning("No demand data available for the selected date range.")
+        return
 
-    # Aggregate in case there are multiple transactions on the same date
-    daily_agg = df.groupby("Date", as_index=False).agg({
-        "Opening Balance": "first",
-        "Demand/Sales": "sum",
-        "Receiving": "sum",
-        "Closing Balance": "last"
-    })
+    with st.expander("📊 Daily Demand Analysis", expanded=True):
+        d_total = daily_demand.sum()
+        d_mean = daily_demand.mean()
+        d_std = daily_demand.std()
+        d_cov = d_std / d_mean if d_mean > 0 else 0.0
+        d_min = daily_demand.min()
+        d_max = daily_demand.max()
+        d_zeros = int((daily_demand == 0).sum())
 
-    # Reindex across the full calendar date span
-    full_idx = pd.date_range(daily_agg["Date"].min(), daily_agg["Date"].max(), freq="D")
-    daily_full = daily_agg.set_index("Date").reindex(full_idx)
-    daily_full.index.name = "Date"
+        m1, m2, m3, m4, m5, m6, m7 = st.columns(7)
+        m1.metric("Total Demand", f"{d_total:,.0f}")
+        m2.metric("Daily Avg Demand", f"{d_mean:,.2f}")
+        m3.metric("Daily Std Dev", f"{d_std:,.2f}")
+        m4.metric("Daily CoV", f"{d_cov:.3f}")
+        m5.metric("Daily Min Demand", f"{d_min:,.0f}")
+        m6.metric("Daily Max Demand", f"{d_max:,.0f}")
+        m7.metric("Zero-Demand Days", f"{d_zeros} / {len(daily_demand)}")
 
-    daily_full["Demand/Sales"] = daily_full["Demand/Sales"].fillna(0)
-    daily_full["Receiving"] = daily_full["Receiving"].fillna(0)
-    daily_full["Closing Balance"] = daily_full["Closing Balance"].ffill().fillna(0)
-    daily_full["Opening Balance"] = daily_full["Opening Balance"].fillna(daily_full["Closing Balance"])
+        # Row 1: Daily Demand Graph
+        st.markdown("**Daily Demand Over Time**")
+        chart_style = st.radio(
+            "Chart Style:",
+            ["Bar Chart", "Line Chart"],
+            horizontal=True,
+            key=f"daily_chart_style_{key_prefix}"
+        )
 
-    return daily_full.reset_index()
+        x_vals = daily_demand.index
+        fig_daily = go.Figure()
+        if chart_style == "Bar Chart":
+            fig_daily.add_trace(go.Bar(
+                x=x_vals,
+                y=daily_demand.values,
+                name="Daily Demand",
+                marker_color='rgba(173, 216, 230, 0.85)',
+                marker_line=dict(color='#3399ff', width=1)
+            ))
+        else:
+            fig_daily.add_trace(go.Scatter(
+                x=x_vals,
+                y=daily_demand.values,
+                mode='lines+markers',
+                name="Daily Demand",
+                line=dict(color='#3399ff', width=2),
+                marker=dict(size=4)
+            ))
+
+        fig_daily.add_hline(
+            y=d_mean,
+            line_dash="dash",
+            line_color="orange",
+            annotation_text=f"Avg: {d_mean:,.2f}",
+            annotation_font_color="orange"
+        )
+        fig_daily.update_layout(
+            title="Daily Demand Trend",
+            xaxis_title="Date",
+            yaxis_title="Demand Quantity",
+            height=350
+        )
+        st.plotly_chart(style_plotly_fig(fig_daily), use_container_width=True)
+
+        st.divider()
+
+        # Row 2: Daily Demand Histogram
+        st.markdown("**Daily Demand Histogram**")
+        d_min_f = float(d_min)
+        d_max_f = float(d_max)
+        d_range = d_max_f - d_min_f
+
+        if d_range == 0:
+            st.info("Daily demand is constant across all days. No histogram distribution to display.")
+        else:
+            h_ctrl_col, h_chart_col = st.columns([1, 3])
+            with h_ctrl_col:
+                daily_bin_method = st.radio(
+                    "Define Bins By:",
+                    ["Number of Bins", "Bin Size"],
+                    key=f"daily_bin_method_{key_prefix}"
+                )
+
+                fig_daily_hist = go.Figure()
+                if daily_bin_method == "Number of Bins":
+                    daily_num_bins = st.number_input(
+                        "Number of Bins",
+                        min_value=2,
+                        max_value=200,
+                        value=15,
+                        step=1,
+                        key=f"daily_num_bins_{key_prefix}"
+                    )
+                    fig_daily_hist.add_trace(go.Histogram(
+                        x=daily_demand.values,
+                        nbinsx=int(daily_num_bins),
+                        marker_color='rgba(173, 216, 230, 0.8)',
+                        marker_line=dict(color='#3399ff', width=2),
+                        name="Frequency"
+                    ))
+                    d_counts, d_edges = np.histogram(daily_demand.values, bins=int(daily_num_bins))
+                else:
+                    default_bin_size = max(1.0, round(d_range / 15, 1)) if d_range >= 15 else 1.0
+                    daily_bin_size = st.number_input(
+                        "Bin Size (Units)",
+                        min_value=0.1,
+                        value=float(default_bin_size),
+                        step=1.0,
+                        key=f"daily_bin_size_{key_prefix}"
+                    )
+                    fig_daily_hist.add_trace(go.Histogram(
+                        x=daily_demand.values,
+                        xbins=dict(start=d_min_f, end=d_max_f + daily_bin_size, size=daily_bin_size),
+                        marker_color='rgba(173, 216, 230, 0.8)',
+                        marker_line=dict(color='#3399ff', width=2),
+                        name="Frequency"
+                    ))
+                    d_bins_arr = np.arange(d_min_f, d_max_f + daily_bin_size + 1e-9, daily_bin_size)
+                    if len(d_bins_arr) < 2:
+                        d_bins_arr = np.array([d_min_f, d_max_f + daily_bin_size])
+                    d_counts, d_edges = np.histogram(daily_demand.values, bins=d_bins_arr)
+
+            with h_chart_col:
+                fig_daily_hist.update_layout(
+                    title="Daily Demand Frequency Distribution",
+                    xaxis_title="Daily Demand Quantity",
+                    yaxis_title="Frequency (Days)",
+                    bargap=0.05
+                )
+                st.plotly_chart(style_plotly_fig(fig_daily_hist), use_container_width=True)
+
+            daily_freq_df = pd.DataFrame({
+                "Bin Start": np.round(d_edges[:-1], 2),
+                "Bin End": np.round(d_edges[1:], 2),
+                "Frequency (Days)": d_counts
+            })
+            tot_days = daily_freq_df["Frequency (Days)"].sum()
+            if tot_days > 0:
+                daily_freq_df["% of Days"] = np.round((daily_freq_df["Frequency (Days)"] / tot_days) * 100, 2)
+                daily_freq_df["Cumulative %"] = np.round(daily_freq_df["% of Days"].cumsum(), 2)
+            else:
+                daily_freq_df["% of Days"] = 0.0
+                daily_freq_df["Cumulative %"] = 0.0
+
+            with st.expander("View Daily Demand Frequency Table", expanded=False):
+                st.dataframe(daily_freq_df, use_container_width=True, hide_index=True)
 
 
 # ------------------------------------------------
 # Page Header & File Upload
 # ------------------------------------------------
 st.title("Custom Data EOQ & Capacity Optimization")
-st.write("Upload historical inventory ledger data to compute demand statistics, constrained Economic Order Quantity (EOQ), and policy simulations.")
+st.write("Upload historical inventory ledger data, select your analysis period, and compute capacity-constrained EOQ & simulations.")
 
 col_up, col_tmpl = st.columns([3, 1])
 with col_up:
     uploaded_file = st.file_uploader(
         "Upload Inventory Data (.xlsx with SKU tabs or .csv)",
-        type=["xlsx", "xls", "csv"]
+        type=["xlsx", "xls", "csv"],
+        key="eoq_custom_upload"
     )
 with col_tmpl:
     st.markdown("<br>", unsafe_allow_html=True)
@@ -105,40 +227,130 @@ if uploaded_file is None:
     st.stop()
 
 # ------------------------------------------------
-# Parse Uploaded File & SKU Sheet Selection
+# Parse Uploaded File, SKU Sheet, & Date Controls
 # ------------------------------------------------
 try:
     if uploaded_file.name.endswith(".csv"):
-        raw_df = pd.read_csv(uploaded_file)
+        df_raw = pd.read_csv(uploaded_file)
         selected_sku = uploaded_file.name.rsplit(".", 1)[0]
     else:
         excel_file = pd.ExcelFile(uploaded_file)
         sheet_names = excel_file.sheet_names
         selected_sku = st.sidebar.selectbox("Select SKU / Sheet", sheet_names)
-        raw_df = pd.read_excel(excel_file, sheet_name=selected_sku)
+        df_raw = pd.read_excel(excel_file, sheet_name=selected_sku)
 
-    required_cols = {"Date", "Opening Balance", "Demand/Sales", "Receiving", "Closing Balance"}
-    missing_cols = required_cols - set(c.strip() for c in raw_df.columns)
-    if missing_cols:
-        st.error(f"Uploaded sheet is missing required columns: {', '.join(missing_cols)}")
+    df_raw.columns = [c.strip() for c in df_raw.columns]
+
+    if "Demand/Sales" not in df_raw.columns:
+        st.error("Error: The uploaded file must contain a 'Demand/Sales' column.")
         st.stop()
 
-    daily_df = prepare_daily_series(raw_df)
+    # Date Column & Format Controls
+    cols = list(df_raw.columns)
+    default_date_idx = cols.index("Date") if "Date" in cols else 0
+
+    c_col1, c_col2, c_col3 = st.columns([1.2, 1.3, 1.5])
+    with c_col1:
+        date_col = st.selectbox("Select Date Column", options=cols, index=default_date_idx)
+    with c_col2:
+        st.markdown("<br>", unsafe_allow_html=True)
+        day_first = st.checkbox("Dates are in DD/MM/YYYY format", value=True)
+
+    # Clean & Parse Dates
+    df_clean = df_raw.copy()
+    df_clean[date_col] = pd.to_datetime(df_clean[date_col], dayfirst=day_first, errors="coerce")
+
+    invalid_dates = df_clean[date_col].isna().sum()
+    if invalid_dates > 0:
+        st.warning(f"Dropped {invalid_dates} row(s) with invalid or missing dates.")
+    df_clean = df_clean.dropna(subset=[date_col]).sort_values(date_col)
+
+    if df_clean.empty:
+        st.error("No valid dates remained after parsing. Please check the date column format.")
+        st.stop()
+
+    df_clean[date_col] = df_clean[date_col].dt.normalize()
+    df_clean["Demand/Sales"] = pd.to_numeric(df_clean["Demand/Sales"], errors="coerce").fillna(0)
+
+    # Group by date and reindex across full calendar date range, filling absent dates with 0
+    daily_grouped = df_clean.groupby(date_col)["Demand/Sales"].sum()
+    full_date_range = pd.date_range(start=daily_grouped.index.min(), end=daily_grouped.index.max(), freq="D")
+    full_daily_demand = daily_grouped.reindex(full_date_range, fill_value=0)
+    full_daily_demand.index.name = "Date"
+
+    # Date Range Filter (Trim inactive pre-launch/post-cycle periods)
+    file_id = f"{uploaded_file.name}_{uploaded_file.size}_{selected_sku}"
+    min_dt = full_daily_demand.index.min().date()
+    max_dt = full_daily_demand.index.max().date()
+
+    with c_col3:
+        date_selection = st.date_input(
+            "Analysis Period (Start & End Date)",
+            value=(min_dt, max_dt),
+            min_value=min_dt,
+            max_value=max_dt,
+            key=f"date_filter_{file_id}",
+            help="Filter out inactive months so demand metrics, histograms, EOQ, and simulations run only on your selected period."
+        )
+
+    if isinstance(date_selection, tuple):
+        if len(date_selection) < 2:
+            st.info("Select an **End Date** in the calendar to update the analysis.")
+            st.stop()
+        start_dt, end_dt = date_selection[0], date_selection[1]
+    else:
+        start_dt = end_dt = date_selection
+
+    if start_dt > end_dt:
+        st.error("Start Date must be on or before End Date.")
+        st.stop()
+
+    start_ts = pd.Timestamp(start_dt)
+    end_ts = pd.Timestamp(end_dt)
+
+    # Filtered continuous daily demand series (absent dates = 0)
+    actual_daily_demand = full_daily_demand.loc[start_ts:end_ts]
+    df_raw_filtered = df_clean[(df_clean[date_col] >= start_ts) & (df_clean[date_col] <= end_ts)]
+
+    st.caption(
+        f"📅 **Full File Range:** {min_dt.strftime('%d-%b-%Y')} → {max_dt.strftime('%d-%b-%Y')} ({len(full_daily_demand)} days)  |  "
+        f"**Active Filtered Period:** {start_dt.strftime('%d-%b-%Y')} → {end_dt.strftime('%d-%b-%Y')} ({len(actual_daily_demand)} days)"
+    )
+
+    # Data Preview: Filtered Raw Rows vs. Continuous Date-Filled Timeline
+    df_filled_display = actual_daily_demand.reset_index()
+    df_filled_display.columns = ["Date", "Daily Demand"]
+    df_filled_display["Date"] = df_filled_display["Date"].dt.strftime("%Y-%m-%d")
+
+    zero_days = int((actual_daily_demand == 0).sum())
+    with st.expander(
+        f"📋 Data Preview: Filtered Raw Rows vs. Continuous Daily Timeline ({len(df_raw_filtered)} rows → {len(df_filled_display)} days)",
+        expanded=False
+    ):
+        t_col1, t_col2 = st.columns(2)
+        with t_col1:
+            st.markdown(f"**📄 Filtered Raw Data ({len(df_raw_filtered)} rows)**")
+            st.dataframe(df_raw_filtered, use_container_width=True, height=300, hide_index=True)
+        with t_col2:
+            st.markdown(f"**📅 Date-Filled Daily Data ({len(df_filled_display)} days | {zero_days} zero-demand days)**")
+            st.dataframe(df_filled_display, use_container_width=True, height=300, hide_index=True)
 
 except Exception as e:
-    st.error(f"Error reading uploaded file: {e}")
+    st.error(f"Error processing uploaded file: {e}")
     st.stop()
 
 # ------------------------------------------------
-# Extract Historical Demand & Inventory Stats
+# Extract Filtered Demand & Inventory Stats
 # ------------------------------------------------
-calendar_days = len(daily_df)
-total_hist_demand = float(daily_df["Demand/Sales"].sum())
-avg_daily_demand = float(daily_df["Demand/Sales"].mean())
-std_daily_demand = float(daily_df["Demand/Sales"].std(ddof=1)) if calendar_days > 1 else 0.0
+calendar_days = len(actual_daily_demand)
+avg_daily_demand = float(actual_daily_demand.mean())
+std_daily_demand = float(actual_daily_demand.std(ddof=1)) if calendar_days > 1 else 0.0
 cov = (std_daily_demand / avg_daily_demand) if avg_daily_demand > 0 else 0.0
-hist_max_inv = int(daily_df["Closing Balance"].max())
-hist_avg_inv = float(daily_df["Closing Balance"].mean())
+
+if "Closing Balance" in df_raw_filtered.columns and not df_raw_filtered.empty:
+    hist_max_inv = int(pd.to_numeric(df_raw_filtered["Closing Balance"], errors="coerce").fillna(0).max())
+else:
+    hist_max_inv = int(max(avg_daily_demand * 15, 100))
 
 # ------------------------------------------------
 # Sidebar Cost, Capacity & Policy Inputs
@@ -166,42 +378,16 @@ rop = st.sidebar.number_input("Reorder Point (ROP) for Simulation", min_value=0,
 lead_time = st.sidebar.number_input("Lead Time (Days)", min_value=0, value=3, step=1)
 
 # ------------------------------------------------
-# Historical Data Summary Section
+# Section 1: Daily Demand Analysis (Filtered & Zero-Filled)
 # ------------------------------------------------
 st.divider()
-st.subheader(f"Historical Data Overview — {selected_sku}")
-
-h1, h2, h3, h4, h5 = st.columns(5)
-h1.metric("Date Span", f"{calendar_days} days")
-h2.metric("Avg Daily Demand", f"{avg_daily_demand:,.2f} units")
-h3.metric("Annualized Demand", f"{avg_daily_demand * 365:,.0f} units")
-h4.metric("Demand COV", f"{cov:.2f}")
-h5.metric("Hist. Peak Inventory", f"{hist_max_inv:,.0f} units")
-
-with st.expander("View Uploaded Ledger & Historical Inventory Trend"):
-    fig_hist = go.Figure()
-    fig_hist.add_trace(go.Scatter(
-        x=daily_df["Date"], y=daily_df["Closing Balance"],
-        mode="lines", name="Closing Balance", line=dict(color="cyan", width=2)
-    ))
-    fig_hist.add_trace(go.Bar(
-        x=daily_df["Date"], y=daily_df["Demand/Sales"],
-        name="Daily Demand", marker_color="orange", opacity=0.6
-    ))
-    if use_capacity_constraint:
-        fig_hist.add_hline(
-            y=max_capacity, line_dash="dash", line_color="#FF4B4B",
-            annotation_text=f"Max Capacity: {max_capacity:,.0f}", annotation_position="top left"
-        )
-    fig_hist.update_layout(title=f"{selected_sku}: Historical Inventory & Demand", xaxis_title="Date", yaxis_title="Units")
-    st.plotly_chart(style_plotly_fig(fig_hist), use_container_width=True)
-    st.dataframe(raw_df, use_container_width=True, hide_index=True)
+render_daily_demand_analysis(actual_daily_demand, key_prefix=f"eoq_{selected_sku}")
 
 # ------------------------------------------------
-# Theoretical EOQ & Capacity Constraint Analysis
+# Section 2: Theoretical EOQ & Capacity Constraint Analysis
 # ------------------------------------------------
 st.divider()
-st.subheader("Constrained EOQ & Theoretical Cost Analysis")
+st.subheader(f"Constrained EOQ & Theoretical Cost Analysis — {selected_sku}")
 
 annual_demand = avg_daily_demand * 365
 annual_holding_cost_per_unit = unit_value * (holding_cost_pct / 100.0)
@@ -216,7 +402,6 @@ if annual_holding_cost_per_unit > 0 and fixed_ordering_cost > 0 and annual_deman
         effective_eoq = unconstrained_eoq
         is_constrained = False
 
-    # Metrics for Unconstrained vs Constrained EOQ
     def calc_policy_costs(q_val):
         orders = annual_demand / q_val
         avg_inv = q_val / 2.0
@@ -281,7 +466,6 @@ if annual_holding_cost_per_unit > 0 and fixed_ordering_cost > 0 and annual_deman
             x=max_capacity, line_dash="dot", line_color="#FF4B4B",
             annotation_text=f"Max Capacity: {max_capacity:,.0f}", annotation_position="bottom right"
         )
-        # Shade infeasible region
         fig_eoq.add_vrect(
             x0=max_capacity, x1=max_plot_q,
             fillcolor="#FF4B4B", opacity=0.12, line_width=0,
@@ -296,21 +480,21 @@ if annual_holding_cost_per_unit > 0 and fixed_ordering_cost > 0 and annual_deman
     st.plotly_chart(style_plotly_fig(fig_eoq), use_container_width=True)
 
 else:
-    st.warning("Ensure Average Daily Demand, Per Unit Cost, Holding Cost %, and Fixed Ordering Cost are all greater than 0.")
+    st.warning("Ensure Average Daily Demand in your selected date range, Per Unit Cost, Holding Cost %, and Fixed Ordering Cost are all greater than 0.")
     st.stop()
 
 # ------------------------------------------------
-# Operational Simulation (Continuous Review with Capacity Cap)
+# Section 3: Operational Simulation (Continuous Review with Capacity Cap)
 # ------------------------------------------------
 st.divider()
 st.subheader("Capacity-Constrained Operational Simulation")
-st.write("Simulate inventory performance using either your uploaded demand sequence or a 365-day stochastic demand projection.")
+st.write("Simulate inventory performance using either your selected historical date range or a 365-day stochastic demand projection.")
 
 sim_col1, sim_col2 = st.columns(2)
 with sim_col1:
     sim_mode = st.radio(
         "Demand Source for Simulation",
-        ["365-Day Stochastic Projection (from Uploaded Stats)", "Exact Uploaded Historical Demand Sequence"]
+        ["365-Day Stochastic Projection (from Selected Period Stats)", "Exact Selected Period Demand Sequence"]
     )
 with sim_col2:
     default_sim_q = int(round(effective_eoq))
@@ -323,10 +507,14 @@ with sim_col2:
     )
 
 if st.button("Run Simulation", type="primary"):
-    if sim_mode == "Exact Uploaded Historical Demand Sequence":
-        sim_demand = daily_df["Demand/Sales"].to_numpy(dtype=int)
-        sim_dates = daily_df["Date"].tolist()
-        opening_inv = int(daily_df["Opening Balance"].iloc[0])
+    if sim_mode == "Exact Selected Period Demand Sequence":
+        sim_demand = actual_daily_demand.to_numpy(dtype=int)
+        sim_dates = actual_daily_demand.index.tolist()
+        if "Opening Balance" in df_raw_filtered.columns and not df_raw_filtered.empty:
+            raw_ob = int(pd.to_numeric(df_raw_filtered["Opening Balance"], errors="coerce").fillna(0).iloc[0])
+            opening_inv = min(raw_ob, int(max_capacity)) if use_capacity_constraint else raw_ob
+        else:
+            opening_inv = int(min(rop + (sim_q / 2), max_capacity)) if use_capacity_constraint else int(rop + (sim_q / 2))
     else:
         sim_days = 365
         sim_dates = list(range(1, sim_days + 1))
@@ -377,7 +565,6 @@ if st.button("Run Simulation", type="primary"):
         if inv_position < rop:
             order_qty = sim_q
             if use_capacity_constraint:
-                # Cap order so inventory position never exceeds max_capacity
                 available_headroom = max(0, max_capacity - inv_position)
                 order_qty = min(sim_q, available_headroom)
 
@@ -385,7 +572,6 @@ if st.button("Run Simulation", type="primary"):
                 pipeline.append((day_idx + int(lead_time), order_qty))
                 total_orders_placed += 1
 
-    # Annualize simulation costs if historical window != 365 days
     sim_horizon_days = len(sim_demand)
     annualization_factor = 365.0 / sim_horizon_days
 
