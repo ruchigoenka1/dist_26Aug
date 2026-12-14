@@ -2,7 +2,6 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
-import scipy.stats as stats
 import math
 import io
 
@@ -201,7 +200,7 @@ def render_daily_demand_analysis(daily_demand: pd.Series, key_prefix: str = "eoq
 # Page Header & File Upload
 # ------------------------------------------------
 st.title("Custom Data EOQ & Periodic Review Optimization")
-st.write("Upload historical inventory ledger data, select your analysis period, and evaluate capacity-constrained EOQ & Periodic Review replenishment policies.")
+st.write("Upload historical inventory ledger data, select your analysis period, and evaluate capacity-constrained theoretical EOQ & Periodic Review policies.")
 
 col_up, col_tmpl = st.columns([3, 1])
 with col_up:
@@ -339,9 +338,7 @@ except Exception as e:
 # ------------------------------------------------
 # Extract Filtered Demand & Inventory Stats
 # ------------------------------------------------
-calendar_days = len(actual_daily_demand)
 avg_daily_demand = float(actual_daily_demand.mean())
-std_daily_demand = float(actual_daily_demand.std(ddof=1)) if calendar_days > 1 else 0.0
 
 if "Closing Balance" in df_raw_filtered.columns and not df_raw_filtered.empty:
     hist_max_inv = int(pd.to_numeric(df_raw_filtered["Closing Balance"], errors="coerce").fillna(0).max())
@@ -349,7 +346,7 @@ else:
     hist_max_inv = int(max(avg_daily_demand * 15, 100))
 
 # ------------------------------------------------
-# Sidebar Cost, Capacity & Policy Inputs
+# Sidebar Cost, Capacity & Lead Time Inputs
 # ------------------------------------------------
 st.sidebar.divider()
 st.sidebar.header("Cost Parameters")
@@ -511,50 +508,32 @@ else:
     st.stop()
 
 # ------------------------------------------------
-# Section 3: Periodic Review System Optimization
+# Section 3: Theoretical Periodic Review System (Deterministic — No Variation)
 # ------------------------------------------------
 st.divider()
-st.subheader(f"📅 Periodic Review System Optimization — {selected_sku}")
+st.subheader(f"📅 Theoretical Periodic Review System — {selected_sku}")
 st.write(
-    "Analyze an Order-Up-To $(R, S)$ periodic review policy across review intervals to find the lowest total annual cost, "
-    "track average order sizes, and detect where order quantities exceed your capacity limit."
+    "Analyze an Order-Up-To $(R, S)$ periodic review policy under constant average daily demand (zero variation) "
+    "to evaluate order quantities, costs, and capacity limits across review intervals."
 )
 
-pr_ctrl1, pr_ctrl2 = st.columns(2)
-with pr_ctrl1:
-    pr_sl = st.number_input(
-        "Target Service Level (%) for Periodic Review",
-        min_value=50.0,
-        max_value=99.99,
-        value=95.0,
-        step=0.1
-    )
-with pr_ctrl2:
-    max_review_days = st.number_input(
-        "Max Review Period Range (Days)",
-        min_value=7,
-        max_value=365,
-        value=90,
-        step=7
-    )
-
-z_score = stats.norm.ppf(pr_sl / 100.0)
+max_review_days = st.number_input(
+    "Max Review Period Range (Days)",
+    min_value=7,
+    max_value=365,
+    value=90,
+    step=7
+)
 
 pr_data = []
 for t in range(1, int(max_review_days) + 1):
-    # Standard Deviation over protection interval (T + L)
-    std_dev_lt = std_daily_demand * math.sqrt(t + lead_time)
-
-    # Safety Stock and Order-Up-To Target Level (S)
-    ss = z_score * std_dev_lt
-    target_level = (avg_daily_demand * (t + lead_time)) + ss
-
-    # Average Order Quantity placed each review cycle = Avg Daily Demand * T
+    # Deterministic Periodic Review (Zero Variation -> Safety Stock = 0)
     avg_order_qty = avg_daily_demand * t
+    target_level = avg_daily_demand * (t + lead_time)
     exceeds_cap = bool(use_capacity_constraint and (avg_order_qty > max_capacity))
 
-    # Operational & Cost Metrics
-    avg_inv = ss + (avg_order_qty / 2.0)
+    # Cycle Inventory & Cost Metrics
+    avg_inv = avg_order_qty / 2.0
     num_orders = 365.0 / t
     hc = avg_inv * annual_holding_cost_per_unit
     oc = num_orders * fixed_ordering_cost
@@ -563,8 +542,7 @@ for t in range(1, int(max_review_days) + 1):
     pr_data.append({
         "Review Period (Days)": int(t),
         "Average Order Qty": avg_order_qty,
-        "Target Level (S)": target_level,
-        "Safety Stock": ss,
+        "Order-Up-To Level (S)": target_level,
         "No of Orders": num_orders,
         "Average Inventory": avg_inv,
         "Holding Cost ($)": hc,
@@ -606,13 +584,13 @@ st.markdown("#### Optimal Feasible Periodic Review Policy" if use_capacity_const
 pr_c1, pr_c2, pr_c3, pr_c4 = st.columns(4)
 pr_c1.metric("Optimal Review Period (T)", f"{opt_pr['Review Period (Days)']:.0f} days")
 pr_c2.metric("Avg Order Qty (at Optimal T)", f"{opt_pr['Average Order Qty']:,.0f} units")
-pr_c3.metric("Target Level (Order-Up-To S)", f"{opt_pr['Target Level (S)']:,.0f} units")
+pr_c3.metric("Order-Up-To Level (S)", f"{opt_pr['Order-Up-To Level (S)']:,.0f} units")
 pr_c4.metric("Orders / Year", f"{opt_pr['No of Orders']:,.1f}")
 
 pr_c5, pr_c6, pr_c7, pr_c8 = st.columns(4)
-pr_c5.metric("Safety Stock", f"{opt_pr['Safety Stock']:,.0f} units")
-pr_c6.metric("Average Inventory", f"{opt_pr['Average Inventory']:,.0f} units")
-pr_c7.metric("Annual Holding Cost", f"${opt_pr['Holding Cost ($)']:,.0f}")
+pr_c5.metric("Average Inventory", f"{opt_pr['Average Inventory']:,.0f} units")
+pr_c6.metric("Annual Holding Cost", f"${opt_pr['Holding Cost ($)']:,.0f}")
+pr_c7.metric("Annual Ordering Cost", f"${opt_pr['Ordering Cost ($)']:,.0f}")
 pr_c8.metric("Total Inventory Cost", f"${opt_pr['Total Inventory Cost ($)']:,.0f}")
 
 st.divider()
@@ -662,8 +640,7 @@ st.markdown("##### Periodic Review Cost & Order Quantity Table")
 pr_display_cols = [
     "Review Period (Days)",
     "Average Order Qty",
-    "Target Level (S)",
-    "Safety Stock",
+    "Order-Up-To Level (S)",
     "No of Orders",
     "Average Inventory",
     "Holding Cost ($)",
@@ -677,8 +654,7 @@ st.dataframe(
     df_pr[pr_display_cols].style.format({
         "Review Period (Days)": "{:d}",
         "Average Order Qty": "{:,.0f}",
-        "Target Level (S)": "{:,.0f}",
-        "Safety Stock": "{:,.0f}",
+        "Order-Up-To Level (S)": "{:,.0f}",
         "No of Orders": "{:,.1f}",
         "Average Inventory": "{:,.1f}",
         "Holding Cost ($)": "${:,.0f}",
