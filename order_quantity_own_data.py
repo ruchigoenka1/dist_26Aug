@@ -2,21 +2,9 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+import scipy.stats as stats
 import math
 import io
-
-# ------------------------------------------------
-# Admin Mode Detection
-# Integrates with existing app session state (st.session_state["is_admin"])
-# OR via URL query param (?admin=true) / optional sidebar admin unlock
-# ------------------------------------------------
-def check_is_admin() -> bool:
-    if st.session_state.get("is_admin", False):
-        return True
-    if st.query_params.get("admin", "").lower() == "true":
-        return True
-    return False
-
 
 # ------------------------------------------------
 # Styling Helper (Matches existing app theme)
@@ -209,154 +197,11 @@ def render_daily_demand_analysis(daily_demand: pd.Series, key_prefix: str = "eoq
                 st.dataframe(daily_freq_df, use_container_width=True, hide_index=True)
 
 
-def auto_select_demand_distribution(hist_demand_values: np.ndarray) -> str:
-    """
-    Automatically selects an appropriate non-normal demand generation method
-    based on historical data characteristics (zero-day frequency, CoV, sample size).
-    """
-    n_obs = len(hist_demand_values)
-    mean_d = float(np.mean(hist_demand_values))
-    std_d = float(np.std(hist_demand_values, ddof=1)) if n_obs > 1 else 0.0
-    cov_d = (std_d / mean_d) if mean_d > 0 else 0.0
-    zero_ratio = float(np.mean(hist_demand_values == 0))
-
-    if std_d == 0 or mean_d == 0:
-        return "Constant"
-    # Intermittent / lumpy demand or rich historical sample -> Empirical Bootstrapping
-    if zero_ratio >= 0.15 or cov_d > 0.5 or n_obs >= 30:
-        return "Empirical Bootstrapping"
-    # Short continuous positive sample -> Right-skewed Gamma fit
-    return "Gamma"
-
-
-def run_vectorized_monte_carlo(
-    hist_demand_values: np.ndarray,
-    n_sims: int,
-    n_days: int,
-    order_qty: int,
-    rop: int,
-    lead_time: int,
-    annual_holding_per_unit: float,
-    fixed_ordering_cost: float,
-    use_cap: bool,
-    max_cap: int,
-    forced_model: str = "Auto",
-    seed: int = 42
-):
-    """
-    Fully vectorized Monte Carlo simulation across `n_sims` paths x `n_days` days simultaneously.
-    Automatically selects a non-normal distribution matching the historical demand pattern.
-    """
-    rng = np.random.default_rng(seed)
-
-    mean_d = float(np.mean(hist_demand_values))
-    std_d = float(np.std(hist_demand_values, ddof=1)) if len(hist_demand_values) > 1 else 0.0
-
-    selected_model = auto_select_demand_distribution(hist_demand_values) if forced_model == "Auto" else forced_model
-
-    # 1. Generate (n_sims, n_days) demand matrix without normal assumption
-    if selected_model == "Constant":
-        demand_mat = np.full((n_sims, n_days), round(mean_d), dtype=np.float64)
-    elif selected_model == "Empirical Bootstrapping":
-        demand_mat = rng.choice(hist_demand_values, size=(n_sims, n_days), replace=True).astype(np.float64)
-    else:  # Gamma
-        if std_d > 0 and mean_d > 0:
-            var_d = std_d ** 2
-            theta = var_d / mean_d
-            k = mean_d / theta
-            demand_mat = np.rint(rng.gamma(k, theta, size=(n_sims, n_days)))
-        else:
-            demand_mat = np.full((n_sims, n_days), round(mean_d), dtype=np.float64)
-
-    # 2. Vectorized state initialization across all `n_sims` runs
-    init_inv = float(min(rop + (order_qty / 2.0), max_cap)) if use_cap else float(rop + (order_qty / 2.0))
-    inventory = np.full(n_sims, init_inv, dtype=np.float64)
-
-    lt = max(0, int(lead_time))
-    pipeline_buf = np.zeros((n_sims, lt + 1), dtype=np.float64)
-
-    sum_inv = np.zeros(n_sims, dtype=np.float64)
-    total_demand = np.zeros(n_sims, dtype=np.float64)
-    lost_sales = np.zeros(n_sims, dtype=np.float64)
-    stockout_days = np.zeros(n_sims, dtype=np.int32)
-    orders_placed = np.zeros(n_sims, dtype=np.int32)
-
-    # 3. Vectorized 365-day simulation loop
-    for day in range(n_days):
-        slot = day % (lt + 1)
-
-        arrived = pipeline_buf[:, slot]
-        inventory += arrived
-        pipeline_buf[:, slot] = 0.0
-
-        if use_cap:
-            inventory = np.minimum(inventory, float(max_cap))
-
-        d_today = demand_mat[:, day]
-        total_demand += d_today
-
-        shortfall = np.maximum(0.0, d_today - inventory)
-        lost_sales += shortfall
-        stockout_days += (shortfall > 0).astype(np.int32)
-        inventory = np.maximum(0.0, inventory - d_today)
-
-        sum_inv += inventory
-
-        pipe_total = pipeline_buf.sum(axis=1)
-        inv_pos = inventory + pipe_total
-        need_order = inv_pos < rop
-
-        if np.any(need_order):
-            if use_cap:
-                headroom = np.maximum(0.0, float(max_cap) - inv_pos)
-                qty_to_order = np.where(need_order, np.minimum(float(order_qty), headroom), 0.0)
-            else:
-                qty_to_order = np.where(need_order, float(order_qty), 0.0)
-
-            placed_mask = qty_to_order > 0
-            orders_placed += placed_mask.astype(np.int32)
-
-            if lt == 0:
-                inventory += qty_to_order
-                if use_cap:
-                    inventory = np.minimum(inventory, float(max_cap))
-            else:
-                arr_slot = (day + lt) % (lt + 1)
-                pipeline_buf[:, arr_slot] += qty_to_order
-
-    # 4. Path-level costs and fill rates
-    avg_inv_paths = sum_inv / float(n_days)
-    holding_costs = avg_inv_paths * annual_holding_per_unit
-    ordering_costs = orders_placed * fixed_ordering_cost
-    total_costs = holding_costs + ordering_costs
-
-    fill_rates = np.where(
-        total_demand > 0,
-        ((total_demand - lost_sales) / total_demand) * 100.0,
-        100.0
-    )
-
-    return {
-        "selected_model": selected_model,
-        "total_costs": total_costs,
-        "holding_costs": holding_costs,
-        "ordering_costs": ordering_costs,
-        "fill_rates": fill_rates,
-        "stockout_days": stockout_days,
-        "avg_inv": avg_inv_paths,
-        "orders_placed": orders_placed,
-        "sample_mean_sim": float(np.mean(demand_mat)),
-        "sample_std_sim": float(np.std(demand_mat))
-    }
-
-
 # ------------------------------------------------
-# Page Header & Admin Check
+# Page Header & File Upload
 # ------------------------------------------------
-is_admin = check_is_admin()
-
-st.title("Custom Data EOQ & Capacity Optimization")
-st.write("Upload historical inventory ledger data, select your analysis period, and evaluate capacity-constrained EOQ & inventory cost risk.")
+st.title("Custom Data EOQ & Periodic Review Optimization")
+st.write("Upload historical inventory ledger data, select your analysis period, and evaluate capacity-constrained EOQ & Periodic Review replenishment policies.")
 
 col_up, col_tmpl = st.columns([3, 1])
 with col_up:
@@ -444,7 +289,7 @@ try:
             min_value=min_dt,
             max_value=max_dt,
             key=f"date_filter_{file_id}",
-            help="Filter out inactive months so demand metrics, histograms, EOQ, and simulations run only on your selected period."
+            help="Filter out inactive months so demand metrics, histograms, EOQ, and Periodic Review run only on your selected period."
         )
 
     if isinstance(date_selection, tuple):
@@ -496,6 +341,7 @@ except Exception as e:
 # ------------------------------------------------
 calendar_days = len(actual_daily_demand)
 avg_daily_demand = float(actual_daily_demand.mean())
+std_daily_demand = float(actual_daily_demand.std(ddof=1)) if calendar_days > 1 else 0.0
 
 if "Closing Balance" in df_raw_filtered.columns and not df_raw_filtered.empty:
     hist_max_inv = int(pd.to_numeric(df_raw_filtered["Closing Balance"], errors="coerce").fillna(0).max())
@@ -512,7 +358,7 @@ unit_value = st.sidebar.number_input("Per Unit Cost ($)", min_value=0.01, value=
 holding_cost_pct = st.sidebar.number_input("Annual Holding Cost (% of Unit Cost)", min_value=0.1, value=20.0, step=1.0)
 
 st.sidebar.divider()
-st.sidebar.header("Capacity & Policy Constraints")
+st.sidebar.header("Capacity & Lead Time")
 use_capacity_constraint = st.sidebar.checkbox("Enable Maximum Capacity Constraint", value=True)
 default_cap = max(int(hist_max_inv * 1.1), 100)
 max_capacity = st.sidebar.number_input(
@@ -521,10 +367,9 @@ max_capacity = st.sidebar.number_input(
     value=default_cap,
     step=100,
     disabled=not use_capacity_constraint,
-    help="Hard upper limit on order size and on-hand inventory capacity."
+    help="Hard upper limit on order quantity / storage capacity."
 )
 
-rop = st.sidebar.number_input("Reorder Point (ROP) for Simulation", min_value=0, value=int(avg_daily_demand * 5), step=50)
 lead_time = st.sidebar.number_input("Lead Time (Days)", min_value=0, value=3, step=1)
 
 # ------------------------------------------------
@@ -602,7 +447,7 @@ if annual_holding_cost_per_unit > 0 and fixed_ordering_cost > 0 and annual_deman
             "Holding Cost ($)": h_cost,
             "Ordering Cost ($)": o_cost,
             "Total Inventory Cost ($)": t_cost,
-            "Status": "Exceeds Capacity" if (use_capacity_constraint and q > max_capacity) else "Within Capacity"
+            "Status": "⚠️ Exceeds Capacity" if (use_capacity_constraint and q > max_capacity) else "Within Capacity"
         })
 
     df_costs = pd.DataFrame(cost_rows)
@@ -666,216 +511,180 @@ else:
     st.stop()
 
 # ------------------------------------------------
-# Section 3: Real-World Demand Simulation (Simplified for Beginners, Full Controls for Admin)
+# Section 3: Periodic Review System Optimization
 # ------------------------------------------------
 st.divider()
-st.subheader("Real-World Inventory Cost & Service Simulation")
-st.caption("Simulated demand pattern is automatically modeled from your historical data (accounting for daily demand variability and zero-sale days).")
+st.subheader(f"📅 Periodic Review System Optimization — {selected_sku}")
+st.write(
+    "Analyze an Order-Up-To $(R, S)$ periodic review policy across review intervals to find the lowest total annual cost, "
+    "track average order sizes, and detect where order quantities exceed your capacity limit."
+)
 
-# Beginner-facing inputs (Clean & intuitive)
-sim_c1, sim_c2 = st.columns(2)
-with sim_c1:
-    default_sim_q = int(round(effective_eoq))
-    sim_q = st.number_input(
-        "Order Quantity to Simulate (Units)",
-        min_value=1,
-        max_value=int(max_capacity) if use_capacity_constraint else 10_000_000,
-        value=min(default_sim_q, int(max_capacity)) if use_capacity_constraint else default_sim_q,
-        step=25
-    )
-with sim_c2:
-    confidence_pct = st.number_input(
-        "Cost Confidence Level (%) — Probability cost stays within limit",
+pr_ctrl1, pr_ctrl2 = st.columns(2)
+with pr_ctrl1:
+    pr_sl = st.number_input(
+        "Target Service Level (%) for Periodic Review",
         min_value=50.0,
-        max_value=99.9,
-        value=90.0,
-        step=1.0,
-        help="For example, 90% means there is a 90% chance that your annual total inventory cost will stay within the calculated limit."
+        max_value=99.99,
+        value=95.0,
+        step=0.1
+    )
+with pr_ctrl2:
+    max_review_days = st.number_input(
+        "Max Review Period Range (Days)",
+        min_value=7,
+        max_value=365,
+        value=90,
+        step=7
     )
 
-# Default production simulation parameters (hidden from non-admin users)
-n_simulations = 10000
-forced_model = "Auto"
-sim_seed = 42
+z_score = stats.norm.ppf(pr_sl / 100.0)
 
-# Admin-only advanced engine controls
-if is_admin:
-    with st.expander("🛠️ Admin Simulation Settings", expanded=False):
-        adm_c1, adm_c2, adm_c3 = st.columns(3)
-        with adm_c1:
-            n_simulations = st.number_input(
-                "Number of Simulations (365 days each)",
-                min_value=1000,
-                max_value=50000,
-                value=10000,
-                step=1000
-            )
-        with adm_c2:
-            forced_model = st.selectbox(
-                "Demand Distribution Model",
-                ["Auto", "Empirical Bootstrapping", "Gamma", "Constant"]
-            )
-        with adm_c3:
-            sim_seed = st.number_input("Random Seed", min_value=0, value=42, step=1)
+pr_data = []
+for t in range(1, int(max_review_days) + 1):
+    # Standard Deviation over protection interval (T + L)
+    std_dev_lt = std_daily_demand * math.sqrt(t + lead_time)
 
-if st.button("Simulate Inventory Performance", type="primary"):
-    with st.spinner("Simulating 365-day demand scenarios..."):
-        mc_res = run_vectorized_monte_carlo(
-            hist_demand_values=actual_daily_demand.to_numpy(dtype=np.float64),
-            n_sims=int(n_simulations),
-            n_days=365,
-            order_qty=int(sim_q),
-            rop=int(rop),
-            lead_time=int(lead_time),
-            annual_holding_per_unit=annual_holding_cost_per_unit,
-            fixed_ordering_cost=fixed_ordering_cost,
-            use_cap=use_capacity_constraint,
-            max_cap=int(max_capacity),
-            forced_model=forced_model,
-            seed=int(sim_seed)
+    # Safety Stock and Order-Up-To Target Level (S)
+    ss = z_score * std_dev_lt
+    target_level = (avg_daily_demand * (t + lead_time)) + ss
+
+    # Average Order Quantity placed each review cycle = Avg Daily Demand * T
+    avg_order_qty = avg_daily_demand * t
+    exceeds_cap = bool(use_capacity_constraint and (avg_order_qty > max_capacity))
+
+    # Operational & Cost Metrics
+    avg_inv = ss + (avg_order_qty / 2.0)
+    num_orders = 365.0 / t
+    hc = avg_inv * annual_holding_cost_per_unit
+    oc = num_orders * fixed_ordering_cost
+    tc = hc + oc
+
+    pr_data.append({
+        "Review Period (Days)": int(t),
+        "Average Order Qty": avg_order_qty,
+        "Target Level (S)": target_level,
+        "Safety Stock": ss,
+        "No of Orders": num_orders,
+        "Average Inventory": avg_inv,
+        "Holding Cost ($)": hc,
+        "Ordering Cost ($)": oc,
+        "Total Inventory Cost ($)": tc,
+        "Capacity Status": "⚠️ Exceeds Max Capacity" if exceeds_cap else "Within Capacity",
+        "_exceeds_cap": exceeds_cap
+    })
+
+df_pr = pd.DataFrame(pr_data)
+
+# Unconstrained optimal review period
+opt_pr_unconstrained = df_pr.loc[df_pr["Total Inventory Cost ($)"].idxmin()]
+
+# Check capacity threshold across review period days
+if use_capacity_constraint:
+    feasible_pr = df_pr[~df_pr["_exceeds_cap"]]
+    breach_pr = df_pr[df_pr["_exceeds_cap"]]
+
+    if not breach_pr.empty:
+        first_breach_day = int(breach_pr["Review Period (Days)"].iloc[0])
+        first_breach_qty = float(breach_pr["Average Order Qty"].iloc[0])
+        st.warning(
+            f"**Capacity Constraint Alert:** From **Review Period = {first_breach_day} days** onwards, "
+            f"the Average Order Quantity (**{first_breach_qty:,.0f} units**) exceeds your Maximum Capacity "
+            f"(**{max_capacity:,.0f} units**)."
         )
 
-    total_costs = mc_res["total_costs"]
-    holding_costs = mc_res["holding_costs"]
-    ordering_costs = mc_res["ordering_costs"]
-    fill_rates = mc_res["fill_rates"]
-    stockout_days = mc_res["stockout_days"]
+    if not feasible_pr.empty:
+        opt_pr = feasible_pr.loc[feasible_pr["Total Inventory Cost ($)"].idxmin()]
+    else:
+        opt_pr = opt_pr_unconstrained
+        st.error("Even a 1-day review period has an Average Order Quantity exceeding your Maximum Capacity.")
+else:
+    opt_pr = opt_pr_unconstrained
 
-    cost_limit_conf = float(np.percentile(total_costs, confidence_pct))
-    cost_mean = float(np.mean(total_costs))
-    cost_median = float(np.median(total_costs))
-    cost_min = float(np.min(total_costs))
-    cost_max = float(np.max(total_costs))
+# Optimal Periodic Review KPIs
+st.markdown("#### Optimal Feasible Periodic Review Policy" if use_capacity_constraint else "#### Optimal Periodic Review Policy")
+pr_c1, pr_c2, pr_c3, pr_c4 = st.columns(4)
+pr_c1.metric("Optimal Review Period (T)", f"{opt_pr['Review Period (Days)']:.0f} days")
+pr_c2.metric("Avg Order Qty (at Optimal T)", f"{opt_pr['Average Order Qty']:,.0f} units")
+pr_c3.metric("Target Level (Order-Up-To S)", f"{opt_pr['Target Level (S)']:,.0f} units")
+pr_c4.metric("Orders / Year", f"{opt_pr['No of Orders']:,.1f}")
 
-    fr_mean = float(np.mean(fill_rates))
-    fr_median = float(np.median(fill_rates))
-    fr_conf_floor = float(np.percentile(fill_rates, 100.0 - confidence_pct))
-    fr_min = float(np.min(fill_rates))
-    avg_stockout_days = float(np.mean(stockout_days))
+pr_c5, pr_c6, pr_c7, pr_c8 = st.columns(4)
+pr_c5.metric("Safety Stock", f"{opt_pr['Safety Stock']:,.0f} units")
+pr_c6.metric("Average Inventory", f"{opt_pr['Average Inventory']:,.0f} units")
+pr_c7.metric("Annual Holding Cost", f"${opt_pr['Holding Cost ($)']:,.0f}")
+pr_c8.metric("Total Inventory Cost", f"${opt_pr['Total Inventory Cost ($)']:,.0f}")
 
-    st.success(
-        f"**{confidence_pct:g}% Confidence Limit:** There is a **{confidence_pct:g}% chance** that your "
-        f"annual Total Inventory Cost will stay within **${cost_limit_conf:,.0f}**."
+st.divider()
+
+# Periodic Review Cost Curves Plot
+fig_pr = go.Figure()
+fig_pr.add_trace(go.Scatter(x=df_pr["Review Period (Days)"], y=df_pr["Holding Cost ($)"], mode="lines", name="Holding Cost", line=dict(color="orange")))
+fig_pr.add_trace(go.Scatter(x=df_pr["Review Period (Days)"], y=df_pr["Ordering Cost ($)"], mode="lines", name="Ordering Cost", line=dict(color="cyan")))
+fig_pr.add_trace(go.Scatter(x=df_pr["Review Period (Days)"], y=df_pr["Total Inventory Cost ($)"], mode="lines", name="Total Cost", line=dict(color="lightgreen", width=3)))
+
+fig_pr.add_vline(
+    x=opt_pr["Review Period (Days)"],
+    line_dash="dash",
+    line_color="white",
+    annotation_text=f"Optimal T: {opt_pr['Review Period (Days)']:.0f}d",
+    annotation_position="top right"
+)
+
+if use_capacity_constraint and not df_pr[df_pr["_exceeds_cap"]].empty:
+    breach_start = int(df_pr[df_pr["_exceeds_cap"]]["Review Period (Days)"].iloc[0])
+    fig_pr.add_vline(
+        x=breach_start,
+        line_dash="dot",
+        line_color="#FF4B4B",
+        annotation_text=f"Avg Order > Cap (Day {breach_start}+)",
+        annotation_position="bottom right"
+    )
+    fig_pr.add_vrect(
+        x0=breach_start,
+        x1=int(max_review_days),
+        fillcolor="#FF4B4B",
+        opacity=0.12,
+        line_width=0,
+        annotation_text="Avg Order Qty Exceeds Capacity",
+        annotation_position="top left"
     )
 
-    if is_admin:
-        st.info(
-            f"**Admin Diagnostics:** Model Selected = `{mc_res['selected_model']}` | "
-            f"Runs = `{int(n_simulations):,}` | "
-            f"Simulated Daily Avg = `{mc_res['sample_mean_sim']:.2f}` | "
-            f"Simulated Daily Std Dev = `{mc_res['sample_std_sim']:.2f}`"
-        )
+fig_pr.update_layout(
+    title="Periodic Review Annual Costs vs. Review Period (Days)",
+    xaxis_title="Review Period (Days)",
+    yaxis_title="Annual Cost ($)"
+)
+st.plotly_chart(style_plotly_fig(fig_pr), use_container_width=True)
 
-    # Row 1: Cost Risk Metrics
-    st.markdown("#### Annual Inventory Cost Outlook")
-    cm1, cm2, cm3, cm4, cm5 = st.columns(5)
-    cm1.metric(
-        f"{confidence_pct:g}% Chance Cost Limit",
-        f"${cost_limit_conf:,.0f}",
-        delta=f"+${cost_limit_conf - cost_mean:,.0f} vs Expected",
-        delta_color="off"
-    )
-    cm2.metric("Expected (Average) Cost", f"${cost_mean:,.0f}")
-    cm3.metric("Typical (Median) Cost", f"${cost_median:,.0f}")
-    cm4.metric("Lowest Simulated Cost", f"${cost_min:,.0f}")
-    cm5.metric("Highest Simulated Cost", f"${cost_max:,.0f}")
+# Periodic Review Table (with Average Order Qty & Capacity Flag)
+st.markdown("##### Periodic Review Cost & Order Quantity Table")
+pr_display_cols = [
+    "Review Period (Days)",
+    "Average Order Qty",
+    "Target Level (S)",
+    "Safety Stock",
+    "No of Orders",
+    "Average Inventory",
+    "Holding Cost ($)",
+    "Ordering Cost ($)",
+    "Total Inventory Cost ($)"
+]
+if use_capacity_constraint:
+    pr_display_cols.append("Capacity Status")
 
-    # Row 2: Service & Fill Rate Metrics
-    st.markdown("#### Customer Service & Fill Rate Outlook")
-    fm1, fm2, fm3, fm4, fm5 = st.columns(5)
-    fm1.metric("Expected Fill Rate", f"{fr_mean:.2f}%")
-    fm2.metric("Typical (Median) Fill Rate", f"{fr_median:.2f}%")
-    fm3.metric(f"{confidence_pct:g}% Confidence Min Fill Rate", f"{fr_conf_floor:.2f}%")
-    fm4.metric("Worst-Case Fill Rate", f"{fr_min:.2f}%")
-    fm5.metric("Avg Stockout Days / Yr", f"{avg_stockout_days:.1f} days")
-
-    # Charts
-    chart_c1, chart_c2 = st.columns(2)
-
-    with chart_c1:
-        fig_cost_dist = go.Figure()
-        fig_cost_dist.add_trace(go.Histogram(
-            x=total_costs,
-            nbinsx=40,
-            marker_color='rgba(173, 216, 230, 0.8)',
-            marker_line=dict(color='#3399ff', width=1.5),
-            name="Annual Cost"
-        ))
-        fig_cost_dist.add_vline(
-            x=cost_limit_conf,
-            line_dash="dash",
-            line_color="#FF4B4B",
-            annotation_text=f"{confidence_pct:g}% Limit: ${cost_limit_conf:,.0f}",
-            annotation_position="top right"
-        )
-        fig_cost_dist.add_vline(
-            x=cost_mean,
-            line_dash="dot",
-            line_color="orange",
-            annotation_text=f"Avg: ${cost_mean:,.0f}",
-            annotation_position="top left"
-        )
-        fig_cost_dist.update_layout(
-            title="Annual Total Inventory Cost Range",
-            xaxis_title="Annual Total Inventory Cost ($)",
-            yaxis_title="Scenario Frequency"
-        )
-        st.plotly_chart(style_plotly_fig(fig_cost_dist), use_container_width=True)
-
-    with chart_c2:
-        fig_fr_dist = go.Figure()
-        fig_fr_dist.add_trace(go.Histogram(
-            x=fill_rates,
-            nbinsx=35,
-            marker_color='rgba(144, 238, 144, 0.75)',
-            marker_line=dict(color='lightgreen', width=1.5),
-            name="Fill Rate"
-        ))
-        fig_fr_dist.add_vline(
-            x=fr_mean,
-            line_dash="dash",
-            line_color="cyan",
-            annotation_text=f"Avg Fill Rate: {fr_mean:.2f}%",
-            annotation_position="top left"
-        )
-        fig_fr_dist.update_layout(
-            title="Annual Fill Rate Range",
-            xaxis_title="Fill Rate (%)",
-            yaxis_title="Scenario Frequency"
-        )
-        st.plotly_chart(style_plotly_fig(fig_fr_dist), use_container_width=True)
-
-    # Admin-only detailed percentile table
-    if is_admin:
-        with st.expander("🛠️ Admin: Full Monte Carlo Percentile Table"):
-            pct_levels = [10, 25, 50, 75, 90, 95, 99]
-            if confidence_pct not in pct_levels:
-                pct_levels = sorted(pct_levels + [confidence_pct])
-
-            summary_rows = []
-            for p in pct_levels:
-                summary_rows.append({
-                    "Percentile": f"{p:g}th",
-                    "Total Inventory Cost ($)": np.percentile(total_costs, p),
-                    "Holding Cost ($)": np.percentile(holding_costs, p),
-                    "Ordering Cost ($)": np.percentile(ordering_costs, p),
-                    "Average Inventory (Units)": np.percentile(mc_res["avg_inv"], p),
-                    "Orders Placed / Yr": np.percentile(mc_res["orders_placed"], p),
-                    "Fill Rate (%)": np.percentile(fill_rates, 100.0 - p),
-                    "Stockout Days / Yr": np.percentile(stockout_days, p)
-                })
-
-            df_mc_summary = pd.DataFrame(summary_rows)
-            st.dataframe(
-                df_mc_summary.style.format({
-                    "Total Inventory Cost ($)": "${:,.0f}",
-                    "Holding Cost ($)": "${:,.0f}",
-                    "Ordering Cost ($)": "${:,.0f}",
-                    "Average Inventory (Units)": "{:,.1f}",
-                    "Orders Placed / Yr": "{:,.1f}",
-                    "Fill Rate (%)": "{:.2f}%",
-                    "Stockout Days / Yr": "{:.1f}"
-                }),
-                use_container_width=True,
-                hide_index=True
-            )
+st.dataframe(
+    df_pr[pr_display_cols].style.format({
+        "Review Period (Days)": "{:d}",
+        "Average Order Qty": "{:,.0f}",
+        "Target Level (S)": "{:,.0f}",
+        "Safety Stock": "{:,.0f}",
+        "No of Orders": "{:,.1f}",
+        "Average Inventory": "{:,.1f}",
+        "Holding Cost ($)": "${:,.0f}",
+        "Ordering Cost ($)": "${:,.0f}",
+        "Total Inventory Cost ($)": "${:,.0f}"
+    }),
+    use_container_width=True,
+    hide_index=True
+)
