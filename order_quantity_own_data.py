@@ -429,14 +429,36 @@ if annual_holding_cost_per_unit > 0 and fixed_ordering_cost > 0 and annual_deman
     c7.metric("Total Annual Inv. Cost", f"${eff_total:,.0f}")
     c8.metric("Capacity Cost Penalty", f"${capacity_penalty:,.0f}")
 
-    # Generate Cost Curve Data
-    q_min = max(1, int(round(unconstrained_eoq * 0.2)))
+    # Generate Cost Curve Data (Ensure left side extends below max_capacity even when capacity is small)
+    base_q_min = max(1, int(round(unconstrained_eoq * 0.2)))
+    if use_capacity_constraint and max_capacity < base_q_min:
+        q_min = max(1, int(round(max_capacity * 0.2)))
+    else:
+        q_min = base_q_min
+
     q_max = max(q_min + 10, int(round(max(unconstrained_eoq * 2, max_capacity * 1.15 if use_capacity_constraint else 0))))
-    q_range = np.unique(np.linspace(q_min, q_max, 20).round().astype(int))
+    q_grid = np.linspace(q_min, q_max, 20).round().astype(int).tolist()
+
+    # Guarantee exact Unconstrained EOQ and Max Capacity values appear as explicit rows
+    key_points = [max(1, int(round(unconstrained_eoq)))]
+    if use_capacity_constraint:
+        key_points.append(int(max_capacity))
+
+    q_range = sorted(set(q_grid + key_points))
 
     cost_rows = []
     for q in q_range:
         n_ord, a_inv, h_cost, o_cost, t_cost = calc_policy_costs(float(q))
+        if use_capacity_constraint:
+            if q == int(max_capacity):
+                status_label = "✅ Max Capacity Limit"
+            elif q > int(max_capacity):
+                status_label = "⚠️ Exceeds Capacity"
+            else:
+                status_label = "Within Capacity"
+        else:
+            status_label = "Unconstrained"
+
         cost_rows.append({
             "Order Quantity": int(q),
             "No of Orders": n_ord,
@@ -444,7 +466,7 @@ if annual_holding_cost_per_unit > 0 and fixed_ordering_cost > 0 and annual_deman
             "Holding Cost ($)": h_cost,
             "Ordering Cost ($)": o_cost,
             "Total Inventory Cost ($)": t_cost,
-            "Status": "⚠️ Exceeds Capacity" if (use_capacity_constraint and q > max_capacity) else "Within Capacity"
+            "Status": status_label
         })
 
     df_costs = pd.DataFrame(cost_rows)
