@@ -843,9 +843,3 @@ if base_file is not None:
 
     except Exception as e:
         st.error(f"Error processing file: {e}")
-'''
-
-with open("sku_velocity_risk.py", "w", encoding="utf-8") as f:
-    f.write(code)
-
-print("Updated sku_velocity_risk.py successfully")
