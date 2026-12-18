@@ -45,7 +45,7 @@ def parse_universal_dates(series, preference="Auto-Detect (Day-First Default)"):
         return result.dt.normalize()
 
     raw_str = s_clean[rem_mask].astype(str).str.strip()
-    date_only_str = raw_str.str.replace(r"\s+\d{1,2}:\d{2}(:\d{2})?(\.\d+)?$", "", regex=True)
+    date_only_str = raw_str.str.replace(r"\\s+\\d{1,2}:\\d{2}(:\\d{2})?(\\.\\d+)?$", "", regex=True)
 
     dayfirst_flag = True
     if preference == "Month-First (MM/DD/YYYY)":
@@ -53,7 +53,7 @@ def parse_universal_dates(series, preference="Auto-Detect (Day-First Default)"):
     elif preference == "Day-First (DD/MM/YYYY)":
         dayfirst_flag = True
     else:
-        extracted = date_only_str.str.extract(r"^(\d{1,4})[/\-\.](\d{1,2})[/\-\.](\d{1,4})$")
+        extracted = date_only_str.str.extract(r"^(\\d{1,4})[/\\-\\.](\\d{1,2})[/\\-\\.](\\d{1,4})$")
         valid_parts = extracted.dropna()
         if not valid_parts.empty:
             non_iso = valid_parts[valid_parts[0].str.len() <= 2]
@@ -161,63 +161,70 @@ def load_and_clean_daily_df(uploaded_file, date_pref="Auto-Detect (Day-First Def
     return df_raw, out, meta
 
 
+def _block_bootstrap_sums(arr, t, scale_factor, block_size, n_sims, rng):
+    """Generates n_sims cumulative sums of length t by resampling contiguous blocks."""
+    n = len(arr)
+    eff_block = min(max(1, int(block_size)), n)
+    if eff_block == 1:
+        samples = rng.choice(arr, size=(n_sims, t), replace=True)
+        return samples.sum(axis=1) * scale_factor
+
+    n_blocks = int(np.ceil(t / eff_block))
+    max_start = n - eff_block + 1
+    starts = rng.integers(0, max_start, size=(n_sims, n_blocks))
+    offsets = np.arange(eff_block)
+    idx = (starts[:, :, None] + offsets[None, None, :]).reshape(n_sims, -1)[:, :t]
+    return arr[idx].sum(axis=1) * scale_factor
+
+
 def compute_empirical_range_lookup(
     demand_array,
     max_horizon,
     lower_pct=5.0,
     upper_pct=95.0,
     target_daily_avg=None,
+    block_size=7,
+    min_rolling_windows=30,
     n_sims=1000,
     seed=42,
 ):
     """
-    Determines the demand distribution empirically (never forces Normal for volatile/lumpy data).
-    - If CoV > 0.5 (or high zero-demand share >= 20%): uses Empirical Bootstrapping.
-    - Otherwise (CoV <= 0.5 and low zeros): uses Normal Distribution.
-
-    Directly uses user-supplied lower_pct (e.g., 5.0 -> P5) and upper_pct (e.g., 95.0 -> P95),
-    plus P50 median/avg.
+    Hybrid Empirical + Normal cumulative demand range lookup:
+    1. If CoV <= 0.5 and zero-demand share < 20% -> Normal Distribution:
+       Mean(t) = t * mu, Std(t) = sigma * sqrt(t).
+    2. Otherwise (volatile/lumpy demand) -> Hybrid Rolling Window + Block Bootstrapping:
+       - Uses exact n-day rolling windows whenever at least `min_rolling_windows` exist
+         AND t <= 50% of baseline history length (preserves seasonality & order bursts).
+       - Falls back to contiguous block bootstrapping (default 7-day blocks) for longer horizons.
     """
     arr = np.asarray(demand_array, dtype=float)
-    hist_avg = float(np.mean(arr)) if len(arr) > 0 else 0.0
-    hist_std = float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0
+    n_hist = len(arr)
+    hist_avg = float(np.mean(arr)) if n_hist > 0 else 0.0
+    hist_std = float(np.std(arr, ddof=1)) if n_hist > 1 else 0.0
     cov = hist_std / hist_avg if hist_avg > 0 else 0.0
-    zero_share = float(np.mean(arr == 0)) if len(arr) > 0 else 0.0
+    zero_share = float(np.mean(arr == 0)) if n_hist > 0 else 0.0
 
     effective_avg = target_daily_avg if target_daily_avg is not None else hist_avg
     effective_std = effective_avg * cov
-
-    use_empirical = (cov > 0.5) or (zero_share >= 0.20)
-    if use_empirical and hist_avg > 0:
-        dist_name = "Empirical Bootstrapping"
-        reason = (
-            f"CoV = {cov:.2f} (> 0.5) and/or zero-demand days = {zero_share * 100:.1f}% (≥ 20%), "
-            f"so demand is non-normal / lumpy. Using empirical resampling."
-        )
-    else:
-        dist_name = "Normal Distribution"
-        reason = (
-            f"CoV = {cov:.2f} (≤ 0.5) and zero-demand days = {zero_share * 100:.1f}% (< 20%), "
-            f"so demand is sufficiently stable for a Normal approximation."
-        )
+    scale_factor = (effective_avg / hist_avg) if hist_avg > 0 else 1.0
 
     lower_q = float(np.clip(lower_pct, 0.1, 99.8))
     upper_q = float(np.clip(upper_pct, lower_q + 0.1, 99.9))
 
+    use_normal = (cov <= 0.5) and (zero_share < 0.20)
+    rolling_cutoff_t = max(1, min(n_hist // 2, n_hist - min_rolling_windows + 1))
+
     exp_low = {0: 0.0}
     exp_mid = {0: 0.0}
     exp_high = {0: 0.0}
+    method_by_t = {0: "Origin"}
 
-    if use_empirical and hist_avg > 0:
-        rng = np.random.default_rng(seed)
-        scale_factor = (effective_avg / hist_avg) if hist_avg > 0 else 1.0
-        for t in range(1, max_horizon + 1):
-            samples = rng.choice(arr, size=(n_sims, t), replace=True)
-            sums = samples.sum(axis=1) * scale_factor
-            exp_low[t] = float(max(0.0, np.percentile(sums, lower_q)))
-            exp_mid[t] = float(max(0.0, np.percentile(sums, 50.0)))
-            exp_high[t] = float(max(0.0, np.percentile(sums, upper_q)))
-    else:
+    if use_normal:
+        dist_name = "Normal Distribution"
+        reason = (
+            f"CoV = {cov:.2f} (≤ 0.5) and zero-demand days = {zero_share * 100:.1f}% (< 20%). "
+            f"Using Normal scaling: Mean = n·μ and Std Dev = σ·√n."
+        )
         z_low = norm.ppf(lower_q / 100.0)
         z_high = norm.ppf(upper_q / 100.0)
         for t in range(1, max_horizon + 1):
@@ -226,6 +233,29 @@ def compute_empirical_range_lookup(
             exp_low[t] = float(max(0.0, mu_t + z_low * sigma_t))
             exp_mid[t] = float(max(0.0, mu_t))
             exp_high[t] = float(max(0.0, mu_t + z_high * sigma_t))
+            method_by_t[t] = "Normal (n·μ, σ·√n)"
+    else:
+        dist_name = f"Hybrid: Rolling Window + {block_size}-Day Block Bootstrap"
+        reason = (
+            f"CoV = {cov:.2f} (> 0.5) and/or zero-demand days = {zero_share * 100:.1f}% (≥ 20%). "
+            f"Using exact n-day rolling windows up to t = {rolling_cutoff_t} days (≤ 50% of {n_hist}-day history "
+            f"and ≥ {min_rolling_windows} windows), then {block_size}-day block bootstrapping beyond t = {rolling_cutoff_t}."
+        )
+        rng = np.random.default_rng(seed)
+        s = pd.Series(arr)
+        for t in range(1, max_horizon + 1):
+            if t <= rolling_cutoff_t and n_hist >= t:
+                roll_sums = s.rolling(window=t).sum().dropna().values * scale_factor
+                exp_low[t] = float(max(0.0, np.percentile(roll_sums, lower_q)))
+                exp_mid[t] = float(max(0.0, np.percentile(roll_sums, 50.0)))
+                exp_high[t] = float(max(0.0, np.percentile(roll_sums, upper_q)))
+                method_by_t[t] = f"Rolling Window ({len(roll_sums)} windows)"
+            else:
+                sums = _block_bootstrap_sums(arr, t, scale_factor, block_size, n_sims, rng)
+                exp_low[t] = float(max(0.0, np.percentile(sums, lower_q)))
+                exp_mid[t] = float(max(0.0, np.percentile(sums, 50.0)))
+                exp_high[t] = float(max(0.0, np.percentile(sums, upper_q)))
+                method_by_t[t] = f"Block Bootstrap ({block_size}d)"
 
     stats_info = {
         "dist_name": dist_name,
@@ -238,7 +268,10 @@ def compute_empirical_range_lookup(
         "effective_std": effective_std,
         "lower_q": lower_q,
         "upper_q": upper_q,
-        "use_empirical": use_empirical,
+        "use_normal": use_normal,
+        "rolling_cutoff_t": rolling_cutoff_t,
+        "block_size": block_size,
+        "method_by_t": method_by_t,
     }
     return exp_low, exp_mid, exp_high, stats_info
 
@@ -288,13 +321,14 @@ def create_zoned_fig(title, dates_list, actuals_list, e_min, e_mid, e_max, min_l
 # =====================================================================
 st.title("⚡ SKU Velocity & Probabilistic Risk Analyzer")
 st.markdown(
-    "Upload your baseline demand sheet, determine the **empirical demand distribution** (automatically "
-    "choosing between Empirical Bootstrapping and Normal), compare actual cumulative sales against expected "
-    "velocity bands, and run **Probabilistic Velocity Risk** checks at the batch level."
+    "Upload your baseline demand sheet, determine the **expected cumulative demand band** "
+    "(using **Normal scaling** $n\\cdot\\mu, \\sigma\\sqrt{n}$ for stable SKUs, or a **Hybrid Rolling Window + "
+    "Block Bootstrap** for volatile/lumpy SKUs), compare actual cumulative sales, and run "
+    "**Probabilistic Velocity Risk** checks at the batch level."
 )
 
 # =====================================================================
-# SECTION 1: BASELINE SHEET & EMPIRICAL DISTRIBUTION SETUP
+# SECTION 1: BASELINE SHEET & HYBRID DISTRIBUTION SETUP
 # =====================================================================
 st.subheader("1. Baseline Input Sheet & Demand Distribution")
 
@@ -302,6 +336,15 @@ date_pref = st.sidebar.selectbox(
     "Date Format Order",
     ["Auto-Detect (Day-First Default)", "Day-First (DD/MM/YYYY)", "Month-First (MM/DD/YYYY)"],
     key="global_date_pref",
+)
+block_size = st.sidebar.number_input(
+    "Bootstrap Block Size (Days)",
+    min_value=1,
+    max_value=30,
+    value=7,
+    step=1,
+    help="Used for long horizons beyond 50% of history when demand is non-normal. 7 days preserves weekly seasonality.",
+    key="global_block_size",
 )
 
 base_file = st.file_uploader("Upload Baseline Inventory / Demand Sheet (CSV or Excel)", type=["csv", "xlsx", "xls"], key="base_file")
@@ -381,19 +424,20 @@ if base_file is not None:
         baseline_demand_arr = df_baseline_sample['Demand/Sales'].values
         default_horizon = len(df_base)
 
-        # Compute empirical daily-range lookup
+        # Compute hybrid daily-range lookup
         range_low, range_mid, range_high, dist_stats = compute_empirical_range_lookup(
             demand_array=baseline_demand_arr,
             max_horizon=max(30, default_horizon + 30),
             lower_pct=lower_pct,
             upper_pct=upper_pct,
             target_daily_avg=custom_avg,
+            block_size=int(block_size),
         )
 
         # Show Distribution Assumption & Metrics
         coverage_pct = dist_stats['upper_q'] - dist_stats['lower_q']
         st.info(
-            f"**Assumed Distribution:** `{dist_stats['dist_name']}` — {dist_stats['reason']} "
+            f"**Assumed Model:** `{dist_stats['dist_name']}` — {dist_stats['reason']} "
             f"*(Range band: P{dist_stats['lower_q']:.1f} to P{dist_stats['upper_q']:.1f}, covering {coverage_pct:.1f}% of outcomes)*"
         )
 
@@ -413,6 +457,7 @@ if base_file is not None:
                     f"Lower Bound (P{dist_stats['lower_q']:.1f})": round(range_low[t], 1),
                     "Median / Avg (P50)": round(range_mid[t], 1),
                     f"Upper Bound (P{dist_stats['upper_q']:.1f})": round(range_high[t], 1),
+                    "Method Used": dist_stats["method_by_t"][t],
                 }
                 for t in range(1, max_t_show + 1)
             ]
@@ -456,7 +501,6 @@ if base_file is not None:
             eval_min_date = df_eval['Date'].min().date()
             eval_max_date = df_eval['Date'].max().date()
 
-            # Default start date auto-populated from the chosen sheet
             start_col, end_col = st.columns(2)
             with start_col:
                 plot_start_date = st.date_input(
@@ -489,6 +533,7 @@ if base_file is not None:
                         lower_pct=lower_pct,
                         upper_pct=upper_pct,
                         target_daily_avg=custom_avg,
+                        block_size=int(block_size),
                     )
 
                 df_plot['Actual Cumulative Sales'] = df_plot['Demand/Sales'].cumsum()
@@ -518,6 +563,7 @@ if base_file is not None:
                         f"Lower Expected (P{dist_stats['lower_q']:.1f})": [round(v, 1) for v in e_low_plot],
                         "Avg Expected (P50)": [round(v, 1) for v in e_mid_plot],
                         f"Upper Expected (P{dist_stats['upper_q']:.1f})": [round(v, 1) for v in e_high_plot],
+                        "Method Used": [dist_stats["method_by_t"][t] for t in t_idx],
                     })
                     st.dataframe(comp_tbl, use_container_width=True, hide_index=True)
 
@@ -572,30 +618,16 @@ if base_file is not None:
                     min_value=1.0, max_value=99.9, value=75.0, step=0.1, key="vel_max"
                 )
 
-            z_min = norm.ppf(vel_conf_min / 100.0)
-            z_max = norm.ppf(vel_conf_max / 100.0)
-            z_mid = 0.0
-
             max_possible_age = len(df) + 10
-            hist_exp_min, hist_exp_mid, hist_exp_max = {0: 0}, {0: 0}, {0: 0}
-            historical_demand_array = df[demand_col].values
-
-            if vel_cov > 0.5 and vel_avg_demand > 0:
-                st.caption("🤖 **Auto-Selected Model:** Empirical Bootstrapping (Historical CoV > 0.5 indicates volatile/lumpy demand)")
-                np.random.seed(42)
-                for t in range(1, max_possible_age + 1):
-                    samples = np.random.choice(historical_demand_array, size=(1000, t), replace=True)
-                    sums = samples.sum(axis=1)
-                    hist_exp_min[t] = max(0, np.percentile(sums, 100 - vel_conf_min))
-                    hist_exp_mid[t] = max(0, np.percentile(sums, 50))
-                    hist_exp_max[t] = max(0, np.percentile(sums, 100 - vel_conf_max))
-            else:
-                st.caption("🤖 **Auto-Selected Model:** Normal Distribution (Historical CoV <= 0.5 indicates stable demand)")
-                for t in range(1, max_possible_age + 1):
-                    hist_exp_min[t] = max(0, (vel_avg_demand * t) - (z_min * vel_std_demand * np.sqrt(t)))
-                    hist_exp_mid[t] = max(0, (vel_avg_demand * t) - (z_mid * vel_std_demand * np.sqrt(t)))
-                    hist_exp_max[t] = max(0, (vel_avg_demand * t) - (z_max * vel_std_demand * np.sqrt(t)))
-
+            hist_exp_min, hist_exp_mid, hist_exp_max, vel_stats = compute_empirical_range_lookup(
+                demand_array=df[demand_col].values,
+                max_horizon=max_possible_age,
+                lower_pct=100.0 - vel_conf_min,
+                upper_pct=100.0 - vel_conf_max,
+                target_daily_avg=None,
+                block_size=int(block_size),
+            )
+            st.caption(f"🤖 **Auto-Selected Model:** `{vel_stats['dist_name']}` — {vel_stats['reason']}")
             hist_min_expected = hist_exp_min
 
             # PART A: Point-in-Time Velocity Snapshot
@@ -811,3 +843,9 @@ if base_file is not None:
 
     except Exception as e:
         st.error(f"Error processing file: {e}")
+'''
+
+with open("sku_velocity_risk.py", "w", encoding="utf-8") as f:
+    f.write(code)
+
+print("Updated sku_velocity_risk.py successfully")
