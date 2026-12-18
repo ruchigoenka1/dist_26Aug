@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 from scipy.stats import norm
 
 # ------------------------------------------------
@@ -156,8 +157,19 @@ def load_and_clean_daily_df(uploaded_file, date_pref="Auto-Detect (Day-First Def
     if has_ob:
         out['Opening Balance'] = df_daily[ob_col_sel].ffill().fillna(0.0)
 
+    # Calculate daily Closing Stock if both Opening Balance & Receiving exist
+    if has_ob and has_rec:
+        stock_vals = []
+        curr_stock = float(out['Opening Balance'].iloc[0])
+        for rec_qty, dem_qty in zip(out['Receiving'].values, out['Demand/Sales'].values):
+            curr_stock = max(0.0, curr_stock + rec_qty - dem_qty)
+            stock_vals.append(curr_stock)
+        out['Stock Level'] = stock_vals
+    elif has_ob:
+        out['Stock Level'] = out['Opening Balance']
+
     out = out.reset_index()
-    meta = {"has_receiving": has_rec, "has_opening": has_ob}
+    meta = {"has_receiving": has_rec, "has_opening": has_ob, "has_stock": ('Stock Level' in out.columns)}
     return df_raw, out, meta
 
 
@@ -296,52 +308,104 @@ def compute_empirical_range_lookup(
     return exp_low, exp_mid, exp_high, stats_info
 
 
-def create_zoned_fig(title, dates_list, actuals_list, e_min, e_mid, e_max, min_label, mid_label, max_label, alert_dates=None, alert_vals=None):
-    fig = go.Figure()
+def create_zoned_fig(
+    title,
+    dates_list,
+    actuals_list,
+    e_min,
+    e_mid,
+    e_max,
+    min_label,
+    mid_label,
+    max_label,
+    alert_dates=None,
+    alert_vals=None,
+    stock_levels=None,
+    stock_label="Stock Level (Units)",
+):
+    has_stock = stock_levels is not None and len(stock_levels) > 0
+    fig = make_subplots(specs=[[{"secondary_y": has_stock}]])
 
     # 1. Min Threshold Line (Start of Red Zone)
-    fig.add_trace(go.Scatter(
-        x=dates_list, y=e_min, mode='lines',
-        name=min_label, line=dict(color='rgba(255, 75, 75, 0.85)', width=1.5)
-    ))
+    fig.add_trace(
+        go.Scatter(
+            x=dates_list, y=e_min, mode='lines',
+            name=min_label, line=dict(color='rgba(255, 75, 75, 0.85)', width=1.5)
+        ),
+        secondary_y=False,
+    )
 
     # 2. Mid Threshold Line (Fills down to Min in Red)
-    fig.add_trace(go.Scatter(
-        x=dates_list, y=e_mid, mode='lines',
-        name=mid_label, fill='tonexty', fillcolor='rgba(255, 75, 75, 0.20)',
-        line=dict(color='rgba(255, 200, 0, 0.85)', width=2, dash='dot')
-    ))
+    fig.add_trace(
+        go.Scatter(
+            x=dates_list, y=e_mid, mode='lines',
+            name=mid_label, fill='tonexty', fillcolor='rgba(255, 75, 75, 0.20)',
+            line=dict(color='rgba(255, 200, 0, 0.85)', width=2, dash='dot')
+        ),
+        secondary_y=False,
+    )
 
     # 3. Max Threshold Line (Fills down to Mid in Green)
-    fig.add_trace(go.Scatter(
-        x=dates_list, y=e_max, mode='lines',
-        name=max_label, fill='tonexty', fillcolor='rgba(44, 160, 44, 0.20)',
-        line=dict(color='rgba(44, 160, 44, 0.85)', width=1.5)
-    ))
+    fig.add_trace(
+        go.Scatter(
+            x=dates_list, y=e_max, mode='lines',
+            name=max_label, fill='tonexty', fillcolor='rgba(44, 160, 44, 0.20)',
+            line=dict(color='rgba(44, 160, 44, 0.85)', width=1.5)
+        ),
+        secondary_y=False,
+    )
 
     # 4. Actual Sales Line
-    fig.add_trace(go.Scatter(
-        x=dates_list, y=actuals_list, mode='lines',
-        name='Actual Cumulative Sales', line=dict(color='#ffffff', width=3)
-    ))
+    fig.add_trace(
+        go.Scatter(
+            x=dates_list, y=actuals_list, mode='lines',
+            name='Actual Cumulative Sales', line=dict(color='#ffffff', width=3)
+        ),
+        secondary_y=False,
+    )
 
     # 5. Optional Confirmed Breakout Markers
     if alert_dates is not None and len(alert_dates) > 0:
-        fig.add_trace(go.Scatter(
-            x=alert_dates, y=alert_vals, mode='markers',
-            name='Confirmed Breakout',
-            marker=dict(color='#ff4b4b', size=7, symbol='circle-open', line=dict(width=2, color='#ff4b4b'))
-        ))
+        fig.add_trace(
+            go.Scatter(
+                x=alert_dates, y=alert_vals, mode='markers',
+                name='Confirmed Breakout',
+                marker=dict(color='#ff4b4b', size=7, symbol='circle-open', line=dict(width=2, color='#ff4b4b'))
+            ),
+            secondary_y=False,
+        )
+
+    # 6. Optional Stock Level on Right Axis (Secondary Y)
+    if has_stock:
+        fig.add_trace(
+            go.Scatter(
+                x=dates_list, y=stock_levels, mode='lines',
+                name=stock_label,
+                line=dict(color='rgba(56, 189, 248, 0.90)', width=2, dash='solid'),
+                fill='tozeroy',
+                fillcolor='rgba(56, 189, 248, 0.08)',
+            ),
+            secondary_y=True,
+        )
 
     fig.update_layout(
         title=title,
         xaxis_title="Date",
-        yaxis_title="Cumulative Units Sold",
         hovermode='x unified',
-        margin=dict(l=20, r=20, t=80, b=80),
-        legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="center", x=0.5),
+        margin=dict(l=20, r=20, t=80, b=95),
+        legend=dict(orientation="h", yanchor="top", y=-0.24, xanchor="center", x=0.5),
     )
-    return style_plotly_fig(fig)
+    fig = style_plotly_fig(fig)
+    fig.update_yaxes(title_text="Cumulative Units Sold", secondary_y=False, rangemode="tozero")
+    if has_stock:
+        fig.update_yaxes(
+            title_text=stock_label,
+            secondary_y=True,
+            rangemode="tozero",
+            showgrid=False,
+            linecolor='rgba(56, 189, 248, 0.6)',
+        )
+    return fig
 
 
 # =====================================================================
@@ -723,7 +787,8 @@ if base_file is not None:
         st.subheader("2. Actual Cumulative Sales vs. Expected Velocity Band (Pattern Change Monitor)")
         st.write(
             "Compare actual cumulative sales from either the **first sheet** or a **new demand sheet** "
-            "against the expected velocity band to spot sustained **demand pattern changes**."
+            "against the expected velocity band to spot sustained **demand pattern changes** "
+            "(with **Stock Level** overlaid on the right axis to distinguish stockouts from low demand)."
         )
 
         eval_source = st.radio(
@@ -829,6 +894,8 @@ if base_file is not None:
                         f"✅ **Within Expected Pattern:** No streak of **{int(consec_days_alert)}+ consecutive days** outside the control band."
                     )
 
+                stock_series = df_plot['Stock Level'] if 'Stock Level' in df_plot.columns else None
+
                 fig_cum = create_zoned_fig(
                     title=f"Cumulative Sales vs. Expected Velocity Band ({plot_start_date} to {plot_end_date})",
                     dates_list=df_plot['Date'],
@@ -841,14 +908,20 @@ if base_file is not None:
                     max_label=f"Upper Limit (P{dist_stats['upper_q']:.1f})",
                     alert_dates=alert_dates,
                     alert_vals=alert_vals,
+                    stock_levels=stock_series,
+                    stock_label="Stock Level (Units)",
                 )
                 st.plotly_chart(fig_cum, use_container_width=True)
 
                 with st.expander("View Cumulative Comparison Data Table", expanded=False):
-                    comp_tbl = pd.DataFrame({
+                    comp_dict = {
                         "Date": df_plot['Date'].dt.strftime('%Y-%m-%d'),
                         "Daily Sales": df_plot['Demand/Sales'].round(1),
                         "Actual Cumulative Sales": df_plot['Actual Cumulative Sales'].round(1),
+                    }
+                    if stock_series is not None:
+                        comp_dict["Stock Level"] = stock_series.round(1)
+                    comp_dict.update({
                         f"Lower Expected (P{dist_stats['lower_q']:.1f})": np.round(e_low_plot, 1),
                         "Avg Expected (P50)": np.round(e_mid_plot, 1),
                         f"Upper Expected (P{dist_stats['upper_q']:.1f})": np.round(e_high_plot, 1),
@@ -859,7 +932,7 @@ if base_file is not None:
                         "Consec. Days Out": streak,
                         "Method Used": [dist_stats["method_by_t"][t] for t in t_idx],
                     })
-                    st.dataframe(comp_tbl, use_container_width=True, hide_index=True)
+                    st.dataframe(pd.DataFrame(comp_dict), use_container_width=True, hide_index=True)
 
         st.divider()
 
