@@ -45,7 +45,7 @@ def parse_universal_dates(series, preference="Auto-Detect (Day-First Default)"):
         return result.dt.normalize()
 
     raw_str = s_clean[rem_mask].astype(str).str.strip()
-    date_only_str = raw_str.str.replace(r"\\s+\\d{1,2}:\\d{2}(:\\d{2})?(\\.\\d+)?$", "", regex=True)
+    date_only_str = raw_str.str.replace(r"\s+\d{1,2}:\d{2}(:\d{2})?(\.\d+)?$", "", regex=True)
 
     dayfirst_flag = True
     if preference == "Month-First (MM/DD/YYYY)":
@@ -53,7 +53,7 @@ def parse_universal_dates(series, preference="Auto-Detect (Day-First Default)"):
     elif preference == "Day-First (DD/MM/YYYY)":
         dayfirst_flag = True
     else:
-        extracted = date_only_str.str.extract(r"^(\\d{1,4})[/\\-\\.](\\d{1,2})[/\\-\\.](\\d{1,4})$")
+        extracted = date_only_str.str.extract(r"^(\d{1,4})[/\-\.](\d{1,2})[/\-\.](\d{1,4})$")
         valid_parts = extracted.dropna()
         if not valid_parts.empty:
             non_iso = valid_parts[valid_parts[0].str.len() <= 2]
@@ -466,6 +466,77 @@ if base_file is not None:
         st.divider()
 
         # =====================================================================
+        # SECTION 1B: ROLLING WINDOW STATISTICS SUMMARY (MEAN, STD DEV, COV)
+        # =====================================================================
+        st.subheader("1B. Rolling Window Statistics Summary (Mean, Std Dev, CoV)")
+        st.write(
+            "Inspect how **Mean**, **Standard Deviation**, and **CoV** evolve as the rolling window "
+            "size increases. Windows stop automatically once fewer than the minimum required rolling windows remain."
+        )
+
+        rw_c1, rw_c2 = st.columns(2)
+        with rw_c1:
+            min_windows_floor = st.number_input(
+                "Minimum Rolling Windows Floor",
+                min_value=5,
+                max_value=500,
+                value=30,
+                step=5,
+                help="If a rolling window size cannot produce at least this many windows from the baseline sample, it is excluded.",
+                key="rw_min_windows_floor",
+            )
+        with rw_c2:
+            rw_step_mode = st.radio(
+                "Window Sizes to Display:",
+                ["Standard Presets (1, 3, 7, 14, 21, 30, ...)", "Every Day (1, 2, 3, ...)"],
+                horizontal=True,
+                key="rw_step_mode",
+            )
+
+        s_rw = pd.Series(baseline_demand_arr, dtype=float)
+        n_sample = len(s_rw)
+        max_valid_w = n_sample - int(min_windows_floor) + 1
+
+        if max_valid_w < 1:
+            st.warning(
+                f"Baseline sample only has **{n_sample} days**, which is fewer than the minimum floor of "
+                f"**{int(min_windows_floor)} windows**. Lower the floor or extend your cut-off date."
+            )
+        else:
+            if rw_step_mode.startswith("Standard Presets"):
+                presets = [1, 2, 3, 5, 7, 10, 14, 21, 28, 30, 45, 60, 90, 120, 150, 180, 270, 365]
+                candidate_windows = [w for w in presets if w <= max_valid_w]
+                if max_valid_w not in candidate_windows:
+                    candidate_windows.append(max_valid_w)
+            else:
+                candidate_windows = list(range(1, max_valid_w + 1))
+
+            rw_rows = []
+            for w in candidate_windows:
+                roll_vals = s_rw.rolling(window=w).sum().dropna()
+                n_win = len(roll_vals)
+                if n_win < int(min_windows_floor):
+                    break
+                w_mean = float(roll_vals.mean())
+                w_std = float(roll_vals.std(ddof=1)) if n_win > 1 else 0.0
+                w_cov = (w_std / w_mean) if w_mean > 0 else 0.0
+                rw_rows.append({
+                    "Window (Days)": w,
+                    "# Rolling Windows": n_win,
+                    "Mean": round(w_mean, 2),
+                    "Std Dev": round(w_std, 2),
+                    "CoV": round(w_cov, 3),
+                })
+
+            st.caption(
+                f"Showing **{len(rw_rows)}** valid window size(s) up to **{max_valid_w} days** "
+                f"(out of {n_sample} baseline days) meeting the ≥ **{int(min_windows_floor)}** rolling windows floor."
+            )
+            st.dataframe(pd.DataFrame(rw_rows), use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        # =====================================================================
         # SECTION 2: CUMULATIVE ACTUAL SALES VS EXPECTED VELOCITY BAND
         # =====================================================================
         st.subheader("2. Actual Cumulative Sales vs. Expected Velocity Band")
@@ -843,3 +914,4 @@ if base_file is not None:
 
     except Exception as e:
         st.error(f"Error processing file: {e}")
+```[cite: 13]
