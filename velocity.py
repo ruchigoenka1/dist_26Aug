@@ -2,11 +2,13 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+from scipy.stats import norm
 
 # ------------------------------------------------
 # Page Config & Dark Theme Styling
 # ------------------------------------------------
-st.set_page_config(page_title="SKU Velocity Analyzer", layout="wide")
+st.set_page_config(page_title="SKU Velocity & Risk Analyzer", layout="wide")
+
 
 def style_plotly_fig(fig):
     fig.update_layout(
@@ -14,19 +16,12 @@ def style_plotly_fig(fig):
         paper_bgcolor='#0E1117',
         font=dict(color='white'),
         title_font=dict(color='white'),
-        legend=dict(
-            font=dict(color='white'),
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="right",
-            x=1
-        ),
-        margin=dict(l=20, r=20, t=40, b=20)
+        margin=dict(l=20, r=20, t=60, b=60),
     )
     fig.update_xaxes(showline=True, linewidth=1, linecolor='gray', gridcolor='#2b2b2b')
     fig.update_yaxes(showline=True, linewidth=1, linecolor='gray', gridcolor='#2b2b2b', rangemode="tozero")
     return fig
+
 
 # ------------------------------------------------
 # Universal Smart Date Parser
@@ -98,238 +93,721 @@ def parse_universal_dates(series, preference="Auto-Detect (Day-First Default)"):
     result[rem_mask] = parsed_rem
     return result.dt.normalize()
 
-# ------------------------------------------------
-# Demand Pattern Classification (Syntetos-Boylan)
-# ------------------------------------------------
-def classify_demand_pattern(adi, cv2):
-    if adi < 1.32 and cv2 < 0.49:
-        return "Smooth", "Steady, predictable daily movement."
-    elif adi >= 1.32 and cv2 < 0.49:
-        return "Intermittent", "Gaps between orders, but consistent order sizes."
-    elif adi < 1.32 and cv2 >= 0.49:
-        return "Erratic", "Frequent orders, but highly variable quantities."
+
+def load_and_clean_daily_df(uploaded_file, date_pref="Auto-Detect (Day-First Default)", key_prefix="base"):
+    """Reads CSV/Excel, lets user confirm Date/Demand/Optional columns, and returns continuous daily DF."""
+    if uploaded_file.name.lower().endswith('.csv'):
+        df_raw = pd.read_csv(uploaded_file)
     else:
-        return "Lumpy", "Long gaps between orders AND erratic order sizes."
+        df_raw = pd.read_excel(uploaded_file)
 
-# ------------------------------------------------
-# Main UI
-# ------------------------------------------------
-st.title("⚡ SKU Velocity & Demand Cadence Analyzer")
-st.write("Upload your historical SKU data to measure movement velocity, order cadence, momentum, and inventory turnover.")
+    df_raw = df_raw.dropna(how='all').copy()
+    cols = list(df_raw.columns)
+    lower_cols = {c: str(c).strip().lower() for c in cols}
 
-uploaded_file = st.file_uploader("Upload Historical Data (CSV or Excel)", type=["csv", "xlsx", "xls"])
+    default_date_idx = next((i for i, c in enumerate(cols) if "date" in lower_cols[c]), 0)
+    demand_candidates = [c for c in cols if any(k in lower_cols[c] for k in ["demand", "sales", "outward", "issue"])]
+    rec_candidates = [c for c in cols if "receiv" in lower_cols[c] or "inward" in lower_cols[c]]
+    ob_candidates = [c for c in cols if "open" in lower_cols[c] and "bal" in lower_cols[c]]
 
-if uploaded_file is not None:
-    try:
-        if uploaded_file.name.endswith('.csv'):
-            df_raw = pd.read_csv(uploaded_file)
-        else:
-            df_raw = pd.read_excel(uploaded_file)
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        date_col = st.selectbox("Date Column", options=cols, index=default_date_idx, key=f"{key_prefix}_date_col")
+    with c2:
+        d_idx = cols.index(demand_candidates[0]) if demand_candidates else min(1, len(cols) - 1)
+        demand_col = st.selectbox("Demand / Sales Column", options=cols, index=d_idx, key=f"{key_prefix}_dem_col")
+    with c3:
+        rec_opts = ["None"] + cols
+        r_idx = (cols.index(rec_candidates[0]) + 1) if rec_candidates else 0
+        rec_col_sel = st.selectbox("Receiving Column (Optional)", options=rec_opts, index=r_idx, key=f"{key_prefix}_rec_col")
+    with c4:
+        ob_opts = ["None"] + cols
+        o_idx = (cols.index(ob_candidates[0]) + 1) if ob_candidates else 0
+        ob_col_sel = st.selectbox("Opening Balance (Optional)", options=ob_opts, index=o_idx, key=f"{key_prefix}_ob_col")
 
-        df_raw = df_raw.dropna(how='all').copy()
-        cols = list(df_raw.columns)
-        lower_cols = {c: str(c).strip().lower() for c in cols}
+    df_clean = df_raw.dropna(subset=[date_col]).copy()
+    df_clean[date_col] = parse_universal_dates(df_clean[date_col], preference=date_pref)
+    df_clean = df_clean.dropna(subset=[date_col]).sort_values(by=date_col)
 
-        # Smart column defaults matching existing app format
-        default_date_idx = next((i for i, c in enumerate(cols) if "date" in lower_cols[c]), 0)
-        demand_candidates = [c for c in cols if any(k in lower_cols[c] for k in ["demand", "sales", "outward", "issue"])]
-        closing_candidates = [c for c in cols if "closing" in lower_cols[c] and "pipeline" not in lower_cols[c]]
+    if df_clean.empty:
+        return None, None, None
 
-        st.sidebar.header("Data & Velocity Settings")
-        date_col = st.sidebar.selectbox("Date Column", options=cols, index=default_date_idx)
-        date_pref = st.sidebar.selectbox(
-            "Date Format Order",
-            ["Auto-Detect (Day-First Default)", "Day-First (DD/MM/YYYY)", "Month-First (MM/DD/YYYY)"]
+    df_clean[demand_col] = pd.to_numeric(df_clean[demand_col], errors='coerce').fillna(0.0)
+    agg_dict = {demand_col: 'sum'}
+
+    has_rec = rec_col_sel != "None"
+    has_ob = ob_col_sel != "None"
+    if has_rec:
+        df_clean[rec_col_sel] = pd.to_numeric(df_clean[rec_col_sel], errors='coerce').fillna(0.0)
+        agg_dict[rec_col_sel] = 'sum'
+    if has_ob:
+        df_clean[ob_col_sel] = pd.to_numeric(df_clean[ob_col_sel], errors='coerce')
+        agg_dict[ob_col_sel] = 'first'
+
+    df_daily = df_clean.groupby(date_col, as_index=False).agg(agg_dict).set_index(date_col)
+    full_range = pd.date_range(start=df_daily.index.min(), end=df_daily.index.max(), freq='D')
+    df_daily = df_daily.reindex(full_range)
+    df_daily.index.name = 'Date'
+
+    out = pd.DataFrame(index=df_daily.index)
+    out['Demand/Sales'] = df_daily[demand_col].fillna(0.0)
+    if has_rec:
+        out['Receiving'] = df_daily[rec_col_sel].fillna(0.0)
+    if has_ob:
+        out['Opening Balance'] = df_daily[ob_col_sel].ffill().fillna(0.0)
+
+    out = out.reset_index()
+    meta = {"has_receiving": has_rec, "has_opening": has_ob}
+    return df_raw, out, meta
+
+
+def compute_empirical_range_lookup(
+    demand_array,
+    max_horizon,
+    lower_pct=5.0,
+    upper_pct=95.0,
+    target_daily_avg=None,
+    n_sims=1000,
+    seed=42,
+):
+    """
+    Determines the demand distribution empirically (never forces Normal for volatile/lumpy data).
+    - If CoV > 0.5 (or high zero-demand share >= 20%): uses Empirical Bootstrapping.
+    - Otherwise (CoV <= 0.5 and low zeros): uses Normal Distribution.
+
+    Directly uses user-supplied lower_pct (e.g., 5.0 -> P5) and upper_pct (e.g., 95.0 -> P95),
+    plus P50 median/avg.
+    """
+    arr = np.asarray(demand_array, dtype=float)
+    hist_avg = float(np.mean(arr)) if len(arr) > 0 else 0.0
+    hist_std = float(np.std(arr, ddof=1)) if len(arr) > 1 else 0.0
+    cov = hist_std / hist_avg if hist_avg > 0 else 0.0
+    zero_share = float(np.mean(arr == 0)) if len(arr) > 0 else 0.0
+
+    effective_avg = target_daily_avg if target_daily_avg is not None else hist_avg
+    effective_std = effective_avg * cov
+
+    use_empirical = (cov > 0.5) or (zero_share >= 0.20)
+    if use_empirical and hist_avg > 0:
+        dist_name = "Empirical Bootstrapping"
+        reason = (
+            f"CoV = {cov:.2f} (> 0.5) and/or zero-demand days = {zero_share * 100:.1f}% (≥ 20%), "
+            f"so demand is non-normal / lumpy. Using empirical resampling."
+        )
+    else:
+        dist_name = "Normal Distribution"
+        reason = (
+            f"CoV = {cov:.2f} (≤ 0.5) and zero-demand days = {zero_share * 100:.1f}% (< 20%), "
+            f"so demand is sufficiently stable for a Normal approximation."
         )
 
-        if demand_candidates:
-            demand_col = st.sidebar.selectbox("Demand / Sales Column", options=cols, index=cols.index(demand_candidates[0]))
-        else:
-            demand_col = st.sidebar.selectbox("Demand / Sales Column", options=cols, index=min(1, len(cols) - 1))
+    lower_q = float(np.clip(lower_pct, 0.1, 99.8))
+    upper_q = float(np.clip(upper_pct, lower_q + 0.1, 99.9))
 
-        closing_options = ["None"] + cols
-        default_closing_idx = (cols.index(closing_candidates[0]) + 1) if closing_candidates else 0
-        closing_col_sel = st.sidebar.selectbox("Closing Balance Column (Optional)", options=closing_options, index=default_closing_idx)
-        has_closing = closing_col_sel != "None"
+    exp_low = {0: 0.0}
+    exp_mid = {0: 0.0}
+    exp_high = {0: 0.0}
 
-        momentum_window = st.sidebar.number_input("Momentum Comparison Window (Days)", min_value=7, max_value=180, value=30, step=7)
+    if use_empirical and hist_avg > 0:
+        rng = np.random.default_rng(seed)
+        scale_factor = (effective_avg / hist_avg) if hist_avg > 0 else 1.0
+        for t in range(1, max_horizon + 1):
+            samples = rng.choice(arr, size=(n_sims, t), replace=True)
+            sums = samples.sum(axis=1) * scale_factor
+            exp_low[t] = float(max(0.0, np.percentile(sums, lower_q)))
+            exp_mid[t] = float(max(0.0, np.percentile(sums, 50.0)))
+            exp_high[t] = float(max(0.0, np.percentile(sums, upper_q)))
+    else:
+        z_low = norm.ppf(lower_q / 100.0)
+        z_high = norm.ppf(upper_q / 100.0)
+        for t in range(1, max_horizon + 1):
+            mu_t = effective_avg * t
+            sigma_t = effective_std * np.sqrt(t)
+            exp_low[t] = float(max(0.0, mu_t + z_low * sigma_t))
+            exp_mid[t] = float(max(0.0, mu_t))
+            exp_high[t] = float(max(0.0, mu_t + z_high * sigma_t))
 
-        # Clean & Reindex to Continuous Daily Timeline
-        df_clean = df_raw.dropna(subset=[date_col]).copy()
-        df_clean[date_col] = parse_universal_dates(df_clean[date_col], preference=date_pref)
-        df_clean = df_clean.dropna(subset=[date_col]).sort_values(by=date_col)
+    stats_info = {
+        "dist_name": dist_name,
+        "reason": reason,
+        "hist_avg": hist_avg,
+        "hist_std": hist_std,
+        "cov": cov,
+        "zero_share": zero_share,
+        "effective_avg": effective_avg,
+        "effective_std": effective_std,
+        "lower_q": lower_q,
+        "upper_q": upper_q,
+        "use_empirical": use_empirical,
+    }
+    return exp_low, exp_mid, exp_high, stats_info
 
-        if df_clean.empty:
-            st.error("No valid dates found in the selected Date column.")
+
+def create_zoned_fig(title, dates_list, actuals_list, e_min, e_mid, e_max, min_label, mid_label, max_label):
+    fig = go.Figure()
+
+    # 1. Min Threshold Line (Start of Red Zone)
+    fig.add_trace(go.Scatter(
+        x=dates_list, y=e_min, mode='lines',
+        name=min_label, line=dict(color='rgba(255, 75, 75, 0.85)', width=1.5)
+    ))
+
+    # 2. Mid Threshold Line (Fills down to Min in Red)
+    fig.add_trace(go.Scatter(
+        x=dates_list, y=e_mid, mode='lines',
+        name=mid_label, fill='tonexty', fillcolor='rgba(255, 75, 75, 0.20)',
+        line=dict(color='rgba(255, 200, 0, 0.85)', width=2, dash='dot')
+    ))
+
+    # 3. Max Threshold Line (Fills down to Mid in Green)
+    fig.add_trace(go.Scatter(
+        x=dates_list, y=e_max, mode='lines',
+        name=max_label, fill='tonexty', fillcolor='rgba(44, 160, 44, 0.20)',
+        line=dict(color='rgba(44, 160, 44, 0.85)', width=1.5)
+    ))
+
+    # 4. Actual Sales Line
+    fig.add_trace(go.Scatter(
+        x=dates_list, y=actuals_list, mode='lines',
+        name='Actual Cumulative Sales', line=dict(color='#ffffff', width=3)
+    ))
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="Date",
+        yaxis_title="Cumulative Units Sold",
+        hovermode='x unified',
+        margin=dict(l=20, r=20, t=80, b=80),
+        legend=dict(orientation="h", yanchor="top", y=-0.18, xanchor="center", x=0.5),
+    )
+    return style_plotly_fig(fig)
+
+
+# =====================================================================
+# PAGE HEADER
+# =====================================================================
+st.title("⚡ SKU Velocity & Probabilistic Risk Analyzer")
+st.markdown(
+    "Upload your baseline demand sheet, determine the **empirical demand distribution** (automatically "
+    "choosing between Empirical Bootstrapping and Normal), compare actual cumulative sales against expected "
+    "velocity bands, and run **Probabilistic Velocity Risk** checks at the batch level."
+)
+
+# =====================================================================
+# SECTION 1: BASELINE SHEET & EMPIRICAL DISTRIBUTION SETUP
+# =====================================================================
+st.subheader("1. Baseline Input Sheet & Demand Distribution")
+
+date_pref = st.sidebar.selectbox(
+    "Date Format Order",
+    ["Auto-Detect (Day-First Default)", "Day-First (DD/MM/YYYY)", "Month-First (MM/DD/YYYY)"],
+    key="global_date_pref",
+)
+
+base_file = st.file_uploader("Upload Baseline Inventory / Demand Sheet (CSV or Excel)", type=["csv", "xlsx", "xls"], key="base_file")
+
+if base_file is not None:
+    try:
+        df_base_raw, df_base, base_meta = load_and_clean_daily_df(base_file, date_pref=date_pref, key_prefix="base")
+        if df_base is None or df_base.empty:
+            st.error("No valid dates found in the uploaded baseline sheet.")
             st.stop()
 
-        df_clean[demand_col] = pd.to_numeric(df_clean[demand_col], errors='coerce').fillna(0)
-        agg_rules = {demand_col: 'sum'}
-        if has_closing:
-            df_clean[closing_col_sel] = pd.to_numeric(df_clean[closing_col_sel], errors='coerce')
-            agg_rules[closing_col_sel] = 'last'
+        base_min_date = df_base['Date'].min().date()
+        base_max_date = df_base['Date'].max().date()
 
-        df_daily = df_clean.groupby(date_col, as_index=False).agg(agg_rules).set_index(date_col)
-        full_range = pd.date_range(start=df_daily.index.min(), end=df_daily.index.max(), freq='D')
-        df_daily = df_daily.reindex(full_range)
-        df_daily.index.name = 'Date'
+        with st.expander(f"📋 Baseline Data Preview ({len(df_base_raw)} raw rows → {len(df_base)} continuous days)", expanded=False):
+            p1, p2 = st.columns(2)
+            with p1:
+                st.dataframe(df_base_raw, use_container_width=True, height=250)
+            with p2:
+                st.dataframe(df_base, use_container_width=True, height=250)
 
-        df_daily['Demand'] = df_daily[demand_col].fillna(0)
-        if has_closing:
-            df_daily['Closing Balance'] = df_daily[closing_col_sel].ffill().fillna(0)
+        st.markdown("##### Baseline Assumption Mode & Confidence Band Limits")
+        mode_col, low_col, high_col = st.columns([2, 1, 1])
+        with mode_col:
+            baseline_mode = st.radio(
+                "How should expected daily demand be set?",
+                ["Use Cut-Off Date from Baseline Sheet", "Enter Custom Average Daily Demand"],
+                horizontal=True,
+                key="baseline_mode",
+            )
+        with low_col:
+            lower_pct = st.number_input(
+                "Lower Limit (%)",
+                min_value=0.1,
+                max_value=99.0,
+                value=5.0,
+                step=0.5,
+                help="Percentile for the lower bound of the expected demand range (default: 5% = P5).",
+                key="range_lower_pct",
+            )
+        with high_col:
+            upper_pct = st.number_input(
+                "Upper Limit (%)",
+                min_value=1.0,
+                max_value=99.9,
+                value=95.0,
+                step=0.5,
+                help="Percentile for the upper bound of the expected demand range (default: 95% = P95).",
+                key="range_upper_pct",
+            )
 
-        st.sidebar.caption(
-            f"Detected Range: **{df_daily.index.min().strftime('%d-%b-%Y')}** → "
-            f"**{df_daily.index.max().strftime('%d-%b-%Y')}** ({len(df_daily)} days)"
+        if lower_pct >= upper_pct:
+            st.error("Lower Limit (%) must be strictly less than Upper Limit (%).")
+            st.stop()
+
+        if baseline_mode == "Use Cut-Off Date from Baseline Sheet":
+            cutoff_date = st.date_input(
+                "Select Cut-Off Date (baseline uses data up to and including this date)",
+                value=base_max_date,
+                min_value=base_min_date,
+                max_value=base_max_date,
+                key="baseline_cutoff_date",
+            )
+            df_baseline_sample = df_base[df_base['Date'] <= pd.Timestamp(cutoff_date)].copy()
+            custom_avg = None
+        else:
+            df_baseline_sample = df_base.copy()
+            default_avg = max(0.1, float(df_base['Demand/Sales'].mean()))
+            custom_avg = st.number_input(
+                "Custom Average Daily Demand (Units / Day)",
+                min_value=0.01,
+                value=round(default_avg, 2),
+                step=1.0,
+                key="custom_avg_demand",
+            )
+
+        baseline_demand_arr = df_baseline_sample['Demand/Sales'].values
+        default_horizon = len(df_base)
+
+        # Compute empirical daily-range lookup
+        range_low, range_mid, range_high, dist_stats = compute_empirical_range_lookup(
+            demand_array=baseline_demand_arr,
+            max_horizon=max(30, default_horizon + 30),
+            lower_pct=lower_pct,
+            upper_pct=upper_pct,
+            target_daily_avg=custom_avg,
         )
 
-        # ------------------------------------------------
-        # Core Velocity Calculations
-        # ------------------------------------------------
-        total_days = len(df_daily)
-        total_demand = df_daily['Demand'].sum()
-        avg_daily_velocity = total_demand / total_days if total_days > 0 else 0
+        # Show Distribution Assumption & Metrics
+        coverage_pct = dist_stats['upper_q'] - dist_stats['lower_q']
+        st.info(
+            f"**Assumed Distribution:** `{dist_stats['dist_name']}` — {dist_stats['reason']} "
+            f"*(Range band: P{dist_stats['lower_q']:.1f} to P{dist_stats['upper_q']:.1f}, covering {coverage_pct:.1f}% of outcomes)*"
+        )
 
-        non_zero_demand = df_daily.loc[df_daily['Demand'] > 0, 'Demand']
-        active_days = len(non_zero_demand)
-        active_day_velocity = non_zero_demand.mean() if active_days > 0 else 0
-        active_day_std = non_zero_demand.std() if active_days > 1 else 0
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Effective Avg Daily Demand", f"{dist_stats['effective_avg']:,.2f}")
+        k2.metric("Effective Std Dev", f"{dist_stats['effective_std']:,.2f}")
+        k3.metric("CoV (Std / Avg)", f"{dist_stats['cov']:.2f}")
+        k4.metric("Zero-Demand Days", f"{dist_stats['zero_share'] * 100:.1f}%")
+        k5.metric("Sample Days Used", f"{len(df_baseline_sample)}")
 
-        adi = total_days / active_days if active_days > 0 else np.inf
-        cv2 = (active_day_std / active_day_velocity) ** 2 if active_day_velocity > 0 else 0
-        pattern_label, pattern_desc = classify_demand_pattern(adi, cv2)
+        # Day-by-Day Expected Demand Range Table
+        with st.expander("📅 View Day-by-Day Expected Cumulative Demand Range", expanded=False):
+            max_t_show = min(len(df_base), 365)
+            range_rows = [
+                {
+                    "Day (t)": t,
+                    f"Lower Bound (P{dist_stats['lower_q']:.1f})": round(range_low[t], 1),
+                    "Median / Avg (P50)": round(range_mid[t], 1),
+                    f"Upper Bound (P{dist_stats['upper_q']:.1f})": round(range_high[t], 1),
+                }
+                for t in range(1, max_t_show + 1)
+            ]
+            st.dataframe(pd.DataFrame(range_rows), use_container_width=True, hide_index=True)
 
-        # Recent vs Prior Momentum
-        mw = int(momentum_window)
-        if total_days >= mw * 2:
-            recent_vel = df_daily['Demand'].iloc[-mw:].mean()
-            prior_vel = df_daily['Demand'].iloc[-mw * 2 : -mw].mean()
-            mom_pct = ((recent_vel - prior_vel) / prior_vel * 100) if prior_vel > 0 else 0.0
+        st.divider()
+
+        # =====================================================================
+        # SECTION 2: CUMULATIVE ACTUAL SALES VS EXPECTED VELOCITY BAND
+        # =====================================================================
+        st.subheader("2. Actual Cumulative Sales vs. Expected Velocity Band")
+        st.write(
+            "Compare actual cumulative sales from either the **first sheet** or a **new demand sheet** "
+            "against the expected velocity band starting from your chosen date."
+        )
+
+        eval_source = st.radio(
+            "Select Demand Data for Comparison Plot:",
+            ["Use First Sheet (Baseline Upload)", "Upload a New Demand Sheet"],
+            horizontal=True,
+            key="eval_source_radio",
+        )
+
+        if eval_source == "Use First Sheet (Baseline Upload)":
+            df_eval = df_base.copy()
         else:
-            recent_vel = df_daily['Demand'].iloc[-mw:].mean() if total_days >= mw else avg_daily_velocity
-            prior_vel = np.nan
-            mom_pct = np.nan
-
-        # ------------------------------------------------
-        # 1. Executive Velocity Scorecard
-        # ------------------------------------------------
-        with st.expander("📊 1. Executive Velocity Scorecard", expanded=True):
-            k1, k2, k3, k4, k5, k6 = st.columns(6)
-            k1.metric("Avg Daily Velocity", f"{avg_daily_velocity:,.2f} / day")
-            k2.metric("Active-Day Order Size", f"{active_day_velocity:,.2f}")
-            k3.metric("Active Days", f"{active_days} / {total_days} ({active_days/total_days*100:.1f}%)")
-            k4.metric("ADI (Avg Gap)", f"{adi:.2f} days" if np.isfinite(adi) else "N/A")
-            k5.metric("CV² (Size Var.)", f"{cv2:.2f}")
-            k6.metric("Demand Pattern", pattern_label, help=pattern_desc)
-
-            st.caption(f"**Pattern Insight ({pattern_label}):** {pattern_desc}")
-
-        # ------------------------------------------------
-        # 2. Velocity Trend & Momentum
-        # ------------------------------------------------
-        with st.expander("📈 2. Velocity Trend & Momentum", expanded=True):
-            m_col1, m_col2, m_col3 = st.columns(3)
-            m_col1.metric(f"Recent {mw}-Day Velocity", f"{recent_vel:,.2f} / day")
-            if pd.notna(prior_vel):
-                m_col2.metric(f"Prior {mw}-Day Velocity", f"{prior_vel:,.2f} / day")
-                m_col3.metric(f"Velocity Momentum ({mw}d)", f"{mom_pct:+.1f}%", delta=f"{recent_vel - prior_vel:+.2f} units/day")
+            eval_file = st.file_uploader(
+                "Upload Comparison Demand Sheet (CSV or Excel)",
+                type=["csv", "xlsx", "xls"],
+                key="eval_file",
+            )
+            if eval_file is not None:
+                _, df_eval, _ = load_and_clean_daily_df(eval_file, date_pref=date_pref, key_prefix="eval")
+                if df_eval is None or df_eval.empty:
+                    st.error("No valid dates found in the comparison sheet.")
+                    df_eval = None
             else:
-                m_col2.metric(f"Prior {mw}-Day Velocity", "N/A")
-                m_col3.metric(f"Velocity Momentum ({mw}d)", "Need 2x window days")
+                df_eval = None
 
-            ma_col1, ma_col2, ma_col3 = st.columns(3)
-            show_7 = ma_col1.checkbox("7-Day Rolling Avg", value=True)
-            show_14 = ma_col2.checkbox("14-Day Rolling Avg", value=False)
-            show_30 = ma_col3.checkbox("30-Day Rolling Avg", value=True)
+        if df_eval is not None and not df_eval.empty:
+            eval_min_date = df_eval['Date'].min().date()
+            eval_max_date = df_eval['Date'].max().date()
 
-            fig_vel = go.Figure()
-            fig_vel.add_trace(go.Bar(
-                x=df_daily.index, y=df_daily['Demand'],
-                name="Daily Demand", marker_color="rgba(173, 216, 230, 0.35)"
-            ))
-            if show_7:
-                fig_vel.add_trace(go.Scatter(
-                    x=df_daily.index, y=df_daily['Demand'].rolling(7).mean(),
-                    mode='lines', name="7-Day Velocity", line=dict(color='#00CC96', width=2)
-                ))
-            if show_14:
-                fig_vel.add_trace(go.Scatter(
-                    x=df_daily.index, y=df_daily['Demand'].rolling(14).mean(),
-                    mode='lines', name="14-Day Velocity", line=dict(color='#FFA15A', width=2)
-                ))
-            if show_30:
-                fig_vel.add_trace(go.Scatter(
-                    x=df_daily.index, y=df_daily['Demand'].rolling(30).mean(),
-                    mode='lines', name="30-Day Velocity", line=dict(color='#3399ff', width=2.5)
-                ))
-
-            fig_vel.update_layout(title="Daily Demand & Rolling Velocity", xaxis_title="Date", yaxis_title="Units / Day", height=380)
-            st.plotly_chart(style_plotly_fig(fig_vel), use_container_width=True)
-
-        # ------------------------------------------------
-        # 3. Inter-Demand Gap Analysis (Order Cadence)
-        # ------------------------------------------------
-        with st.expander("⏱️ 3. Inter-Demand Gap Analysis (Order Cadence)", expanded=True):
-            demand_dates = df_daily.index[df_daily['Demand'] > 0]
-            if len(demand_dates) >= 2:
-                gaps = pd.Series(demand_dates).diff().dt.days.dropna()
-                g1, g2, g3, g4, g5 = st.columns(5)
-                g1.metric("Min Gap", f"{int(gaps.min())} days")
-                g2.metric("Median Gap", f"{gaps.median():.1f} days")
-                g3.metric("Mean Gap", f"{gaps.mean():.2f} days")
-                g4.metric("90th Pct Gap", f"{np.percentile(gaps, 90):.1f} days")
-                g5.metric("Max Gap", f"{int(gaps.max())} days")
-
-                fig_gap = go.Figure()
-                fig_gap.add_trace(go.Histogram(
-                    x=gaps, marker_color='rgba(255, 161, 90, 0.8)',
-                    marker_line=dict(color='#FFA15A', width=1.5), name="Gap (Days)"
-                ))
-                fig_gap.update_layout(
-                    title="Distribution of Days Between Consecutive Demand Events",
-                    xaxis_title="Days Between Orders", yaxis_title="Count of Gaps", bargap=0.05, height=320
+            # Default start date auto-populated from the chosen sheet
+            start_col, end_col = st.columns(2)
+            with start_col:
+                plot_start_date = st.date_input(
+                    "Start Date (Auto-populated from sheet)",
+                    value=eval_min_date,
+                    min_value=eval_min_date,
+                    max_value=eval_max_date,
+                    key=f"plot_start_{eval_source}",
                 )
-                st.plotly_chart(style_plotly_fig(fig_gap), use_container_width=True)
+            with end_col:
+                plot_end_date = st.date_input(
+                    "End Date",
+                    value=eval_max_date,
+                    min_value=plot_start_date,
+                    max_value=eval_max_date,
+                    key=f"plot_end_{eval_source}",
+                )
+
+            df_plot = df_eval[
+                (df_eval['Date'] >= pd.Timestamp(plot_start_date)) &
+                (df_eval['Date'] <= pd.Timestamp(plot_end_date))
+            ].copy().reset_index(drop=True)
+
+            if not df_plot.empty:
+                horizon_len = len(df_plot)
+                if horizon_len >= len(range_low):
+                    range_low, range_mid, range_high, dist_stats = compute_empirical_range_lookup(
+                        demand_array=baseline_demand_arr,
+                        max_horizon=horizon_len + 10,
+                        lower_pct=lower_pct,
+                        upper_pct=upper_pct,
+                        target_daily_avg=custom_avg,
+                    )
+
+                df_plot['Actual Cumulative Sales'] = df_plot['Demand/Sales'].cumsum()
+                t_idx = np.arange(1, horizon_len + 1)
+                e_low_plot = [range_low[t] for t in t_idx]
+                e_mid_plot = [range_mid[t] for t in t_idx]
+                e_high_plot = [range_high[t] for t in t_idx]
+
+                fig_cum = create_zoned_fig(
+                    title=f"Cumulative Sales vs. Expected Velocity Band ({plot_start_date} to {plot_end_date})",
+                    dates_list=df_plot['Date'],
+                    actuals_list=df_plot['Actual Cumulative Sales'],
+                    e_min=e_low_plot,
+                    e_mid=e_mid_plot,
+                    e_max=e_high_plot,
+                    min_label=f"Lower Limit (P{dist_stats['lower_q']:.1f})",
+                    mid_label="Avg / Median (P50)",
+                    max_label=f"Upper Limit (P{dist_stats['upper_q']:.1f})",
+                )
+                st.plotly_chart(fig_cum, use_container_width=True)
+
+                with st.expander("View Cumulative Comparison Data Table", expanded=False):
+                    comp_tbl = pd.DataFrame({
+                        "Date": df_plot['Date'].dt.strftime('%Y-%m-%d'),
+                        "Daily Sales": df_plot['Demand/Sales'].round(1),
+                        "Actual Cumulative Sales": df_plot['Actual Cumulative Sales'].round(1),
+                        f"Lower Expected (P{dist_stats['lower_q']:.1f})": [round(v, 1) for v in e_low_plot],
+                        "Avg Expected (P50)": [round(v, 1) for v in e_mid_plot],
+                        f"Upper Expected (P{dist_stats['upper_q']:.1f})": [round(v, 1) for v in e_high_plot],
+                    })
+                    st.dataframe(comp_tbl, use_container_width=True, hide_index=True)
+
+        st.divider()
+
+        # =====================================================================
+        # SECTION 3: PROBABILISTIC VELOCITY RISK (BATCH-LEVEL FIFO)
+        # =====================================================================
+        st.subheader("⚡ 3. Probabilistic Velocity Risk")
+        st.write(
+            "Compare actual batch depletion against a probabilistic minimum sales threshold to "
+            "immediately flag stock moving slower than the worst-case statistical expectation."
+        )
+
+        if not (base_meta["has_receiving"] and base_meta["has_opening"]):
+            st.info(
+                "To run batch-level **Probabilistic Velocity Risk**, ensure your baseline sheet includes "
+                "`Opening Balance` and `Receiving` columns."
+            )
+        else:
+            df = df_base.copy()
+            time_col = 'Date'
+            demand_col = 'Demand/Sales'
+            receiving_col = 'Receiving'
+            open_bal_col = 'Opening Balance'
+
+            min_date = df[time_col].min().date()
+            max_date = df[time_col].max().date()
+
+            vel_avg_demand = df[demand_col].mean()
+            vel_std_demand = df[demand_col].std()
+            if pd.isna(vel_std_demand):
+                vel_std_demand = 0.0
+            vel_cov = vel_std_demand / vel_avg_demand if vel_avg_demand > 0 else 0
+
+            st.markdown("##### Configuration & Confidence Levels")
+            vc1, vc2, vc3, vc4, vc5 = st.columns(5)
+            with vc1:
+                st.metric("Historical Avg Demand", f"{vel_avg_demand:.2f}")
+            with vc2:
+                st.metric("Historical Std Dev", f"{vel_std_demand:.2f}")
+            with vc3:
+                st.metric("CoV", f"{vel_cov:.2f}")
+            with vc4:
+                vel_conf_min = st.number_input(
+                    "Min SL (Lower Bound %)",
+                    min_value=1.0, max_value=99.9, value=95.0, step=0.1, key="vel_min"
+                )
+            with vc5:
+                vel_conf_max = st.number_input(
+                    "Max SL (Upper Bound %)",
+                    min_value=1.0, max_value=99.9, value=75.0, step=0.1, key="vel_max"
+                )
+
+            z_min = norm.ppf(vel_conf_min / 100.0)
+            z_max = norm.ppf(vel_conf_max / 100.0)
+            z_mid = 0.0
+
+            max_possible_age = len(df) + 10
+            hist_exp_min, hist_exp_mid, hist_exp_max = {0: 0}, {0: 0}, {0: 0}
+            historical_demand_array = df[demand_col].values
+
+            if vel_cov > 0.5 and vel_avg_demand > 0:
+                st.caption("🤖 **Auto-Selected Model:** Empirical Bootstrapping (Historical CoV > 0.5 indicates volatile/lumpy demand)")
+                np.random.seed(42)
+                for t in range(1, max_possible_age + 1):
+                    samples = np.random.choice(historical_demand_array, size=(1000, t), replace=True)
+                    sums = samples.sum(axis=1)
+                    hist_exp_min[t] = max(0, np.percentile(sums, 100 - vel_conf_min))
+                    hist_exp_mid[t] = max(0, np.percentile(sums, 50))
+                    hist_exp_max[t] = max(0, np.percentile(sums, 100 - vel_conf_max))
             else:
-                st.info("Need at least 2 non-zero demand days to compute inter-demand gaps.")
+                st.caption("🤖 **Auto-Selected Model:** Normal Distribution (Historical CoV <= 0.5 indicates stable demand)")
+                for t in range(1, max_possible_age + 1):
+                    hist_exp_min[t] = max(0, (vel_avg_demand * t) - (z_min * vel_std_demand * np.sqrt(t)))
+                    hist_exp_mid[t] = max(0, (vel_avg_demand * t) - (z_mid * vel_std_demand * np.sqrt(t)))
+                    hist_exp_max[t] = max(0, (vel_avg_demand * t) - (z_max * vel_std_demand * np.sqrt(t)))
 
-        # ------------------------------------------------
-        # 4. Inventory Turnover & Days of Supply (Optional)
-        # ------------------------------------------------
-        if has_closing:
-            with st.expander("📦 4. Inventory Turnover & Days of Supply", expanded=True):
-                avg_stock = df_daily['Closing Balance'].mean()
-                stockout_days = int((df_daily['Closing Balance'] <= 0).sum())
-                days_of_supply = (avg_stock / avg_daily_velocity) if avg_daily_velocity > 0 else np.inf
-                annualized_demand = avg_daily_velocity * 365
-                annual_turns = (annualized_demand / avg_stock) if avg_stock > 0 else np.inf
+            hist_min_expected = hist_exp_min
 
-                in_stock_vel = df_daily.loc[df_daily['Closing Balance'] > 0, 'Demand'].mean() if (df_daily['Closing Balance'] > 0).any() else 0
+            # PART A: Point-in-Time Velocity Snapshot
+            st.markdown("#### Point-in-Time Velocity Snapshot")
+            vel_snapshot_date = st.date_input(
+                "Select Date for Velocity Snapshot",
+                value=max_date, min_value=min_date, max_value=max_date, key="vel_snap_date"
+            )
+            vel_snapshot_ts = pd.Timestamp(vel_snapshot_date)
 
-                t1, t2, t3, t4, t5 = st.columns(5)
-                t1.metric("Avg Closing Stock", f"{avg_stock:,.1f}")
-                t2.metric("Days of Supply (DOS)", f"{days_of_supply:,.1f} days" if np.isfinite(days_of_supply) else "N/A")
-                t3.metric("Annualized Turns", f"{annual_turns:,.2f}x" if np.isfinite(annual_turns) else "N/A")
-                t4.metric("In-Stock Velocity", f"{in_stock_vel:,.2f} / day")
-                t5.metric("Zero-Stock Days", f"{stockout_days} / {total_days}")
+            df_vel_sim = df[df[time_col] <= vel_snapshot_ts].copy()
+            vel_batches = []
+            if not pd.isna(df_vel_sim.loc[0, open_bal_col]) and df_vel_sim.loc[0, open_bal_col] > 0:
+                vel_batches.append({
+                    'receive_date': df_vel_sim.loc[0, time_col],
+                    'original_qty': df_vel_sim.loc[0, open_bal_col],
+                    'remaining_qty': df_vel_sim.loc[0, open_bal_col],
+                    'first_sale_date': pd.NaT,
+                })
 
-        # ------------------------------------------------
-        # 5. Seasonality Profile (Day of Week & Month)
-        # ------------------------------------------------
-        with st.expander("📅 5. Day-of-Week & Monthly Velocity Profile", expanded=False):
-            s_col1, s_col2 = st.columns(2)
-            with s_col1:
-                dow_order = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
-                dow_vel = df_daily.groupby(df_daily.index.day_name())['Demand'].mean().reindex(dow_order).fillna(0)
-                fig_dow = go.Figure(go.Bar(x=dow_vel.index, y=dow_vel.values, marker_color='#3399ff'))
-                fig_dow.update_layout(title="Avg Velocity by Day of Week", xaxis_title="Day", yaxis_title="Avg Units", height=320)
-                st.plotly_chart(style_plotly_fig(fig_dow), use_container_width=True)
+            active_vel_idx = 0
+            for _, row in df_vel_sim.iterrows():
+                current_date = row[time_col]
+                demand = row[demand_col]
+                received = row[receiving_col]
 
-            with s_col2:
-                monthly_vel = df_daily.resample('MS')['Demand'].mean()
-                fig_mon = go.Figure(go.Bar(x=monthly_vel.index.strftime('%b %Y'), y=monthly_vel.values, marker_color='#00CC96'))
-                fig_mon.update_layout(title="Avg Daily Velocity by Month", xaxis_title="Month", yaxis_title="Avg Units / Day", height=320)
-                st.plotly_chart(style_plotly_fig(fig_mon), use_container_width=True)
+                if received > 0:
+                    vel_batches.append({
+                        'receive_date': current_date,
+                        'original_qty': received,
+                        'remaining_qty': received,
+                        'first_sale_date': pd.NaT,
+                    })
+
+                while demand > 0 and active_vel_idx < len(vel_batches):
+                    b = vel_batches[active_vel_idx]
+                    if b['remaining_qty'] > 0:
+                        if pd.isna(b['first_sale_date']):
+                            b['first_sale_date'] = current_date
+                        if b['remaining_qty'] <= demand:
+                            demand -= b['remaining_qty']
+                            b['remaining_qty'] = 0
+                            active_vel_idx += 1
+                        else:
+                            b['remaining_qty'] -= demand
+                            demand = 0
+                    else:
+                        active_vel_idx += 1
+
+            active_vel_records = []
+            for b in vel_batches:
+                if b['remaining_qty'] > 0:
+                    age_receipt = (vel_snapshot_ts - b['receive_date']).days
+                    age_sale = (vel_snapshot_ts - b['first_sale_date']).days if not pd.isna(b['first_sale_date']) else None
+                    actual_sales = b["original_qty"] - b["remaining_qty"]
+
+                    if age_receipt > 0:
+                        min_sales_receipt = hist_min_expected.get(age_receipt, 0)
+                        ratio_receipt = actual_sales / min_sales_receipt if min_sales_receipt > 0 else (float('inf') if actual_sales > 0 else 0)
+                    else:
+                        min_sales_receipt = 0
+                        ratio_receipt = 0
+
+                    if age_sale is not None and age_sale > 0:
+                        min_sales_first = hist_min_expected.get(age_sale, 0)
+                        ratio_first = actual_sales / min_sales_first if min_sales_first > 0 else (float('inf') if actual_sales > 0 else 0)
+                    else:
+                        min_sales_first = 0
+                        ratio_first = None
+
+                    active_vel_records.append({
+                        "Receipt Date": b['receive_date'].strftime('%Y-%m-%d'),
+                        "Days Since Receipt": age_receipt,
+                        "Days Since 1st Sale": age_sale,
+                        "Remaining Qty": int(b['remaining_qty']),
+                        "Actual Sales": int(actual_sales),
+                        "Min Expected (Since Receipt)": min_sales_receipt,
+                        "Velocity Ratio (Receipt)": ratio_receipt,
+                        "Min Expected (Since 1st Sale)": min_sales_first,
+                        "Velocity Ratio (1st Sale)": ratio_first,
+                    })
+
+            if active_vel_records:
+                df_vel = pd.DataFrame(active_vel_records)
+
+                def highlight_risk(val):
+                    if pd.isna(val) or val == float('inf'):
+                        return ''
+                    if isinstance(val, (int, float)):
+                        return 'background-color: rgba(255, 75, 75, 0.2)' if val < 1.0 else 'background-color: rgba(44, 160, 44, 0.2)'
+                    return ''
+
+                styled_df = df_vel.style.map(highlight_risk, subset=["Velocity Ratio (Receipt)"]).format({
+                    "Days Since Receipt": "{:.0f}",
+                    "Days Since 1st Sale": lambda x: f"{x:.0f}" if pd.notnull(x) else "N/A",
+                    "Min Expected (Since Receipt)": "{:.0f}",
+                    "Velocity Ratio (Receipt)": "{:.2f}x",
+                    "Min Expected (Since 1st Sale)": "{:.0f}",
+                    "Velocity Ratio (1st Sale)": lambda x: f"{x:.2f}x" if pd.notnull(x) else "N/A",
+                })
+                st.dataframe(styled_df, use_container_width=True, hide_index=True)
+            else:
+                st.info(f"No active batches available on {vel_snapshot_date} to calculate velocity.")
+
+            # PART B: Individual Batch Velocity Trajectory
+            st.divider()
+            st.markdown("#### 📈 Batch Velocity Trajectory")
+            all_sim_batches = []
+            batch_counter = 1
+            batch_trajectories = {}
+            sim_active_idx = 0
+
+            if not pd.isna(df.loc[0, open_bal_col]) and df.loc[0, open_bal_col] > 0:
+                b_id = f"Batch {batch_counter} - {df.loc[0, time_col].strftime('%Y-%m-%d')} (Opening Qty: {df.loc[0, open_bal_col]:.0f})"
+                all_sim_batches.append({
+                    'id': b_id, 'receive_date': df.loc[0, time_col],
+                    'original_qty': df.loc[0, open_bal_col], 'remaining_qty': df.loc[0, open_bal_col], 'first_sale_date': pd.NaT
+                })
+                batch_trajectories[b_id] = {"receipt_date": df.loc[0, time_col], "original_qty": df.loc[0, open_bal_col], "history": []}
+                batch_counter += 1
+
+            for _, row in df.iterrows():
+                current_date = row[time_col]
+                demand = row[demand_col]
+                received = row[receiving_col]
+
+                if received > 0:
+                    b_id = f"Batch {batch_counter} - {current_date.strftime('%Y-%m-%d')} (Receipt Qty: {received:.0f})"
+                    all_sim_batches.append({
+                        'id': b_id, 'receive_date': current_date,
+                        'original_qty': received, 'remaining_qty': received, 'first_sale_date': pd.NaT
+                    })
+                    batch_trajectories[b_id] = {"receipt_date": current_date, "original_qty": received, "history": []}
+                    batch_counter += 1
+
+                while demand > 0 and sim_active_idx < len(all_sim_batches):
+                    b = all_sim_batches[sim_active_idx]
+                    if b['remaining_qty'] > 0:
+                        if pd.isna(b['first_sale_date']):
+                            b['first_sale_date'] = current_date
+                        if b['remaining_qty'] <= demand:
+                            demand -= b['remaining_qty']
+                            b['remaining_qty'] = 0
+                            sim_active_idx += 1
+                        else:
+                            b['remaining_qty'] -= demand
+                            demand = 0
+                    else:
+                        sim_active_idx += 1
+
+                for b in all_sim_batches:
+                    if len(batch_trajectories[b['id']]['history']) > 0 and batch_trajectories[b['id']]['history'][-1]['remaining_qty'] == 0:
+                        continue
+                    batch_trajectories[b['id']]['history'].append({
+                        'date': current_date,
+                        'remaining_qty': b['remaining_qty'],
+                        'first_sale_date': b['first_sale_date'],
+                    })
+
+            if batch_trajectories:
+                selected_batch_id = st.selectbox("Select a Batch to Inspect", list(batch_trajectories.keys()))
+                traj = batch_trajectories[selected_batch_id]
+                dates, actuals = [], []
+                exp_rec_min, exp_rec_mid, exp_rec_max = [], [], []
+                exp_fs_min, exp_fs_mid, exp_fs_max = [], [], []
+
+                for h in traj['history']:
+                    d = h['date']
+                    rem = h['remaining_qty']
+                    fs_date = h['first_sale_date']
+                    age_receipt = (d - traj['receipt_date']).days
+                    age_sale = (d - fs_date).days if not pd.isna(fs_date) else 0
+                    act_sale = traj['original_qty'] - rem
+
+                    dates.append(d)
+                    actuals.append(act_sale)
+
+                    exp_rec_min.append(hist_exp_min.get(age_receipt, 0) if age_receipt > 0 else 0)
+                    exp_rec_mid.append(hist_exp_mid.get(age_receipt, 0) if age_receipt > 0 else 0)
+                    exp_rec_max.append(hist_exp_max.get(age_receipt, 0) if age_receipt > 0 else 0)
+
+                    exp_fs_min.append(hist_exp_min.get(age_sale, 0) if not pd.isna(fs_date) and age_sale > 0 else 0)
+                    exp_fs_mid.append(hist_exp_mid.get(age_sale, 0) if not pd.isna(fs_date) and age_sale > 0 else 0)
+                    exp_fs_max.append(hist_exp_max.get(age_sale, 0) if not pd.isna(fs_date) and age_sale > 0 else 0)
+
+                tab_rec, tab_fs = st.tabs(["Trajectory (Since Receipt)", "Trajectory (Since 1st Sale)"])
+                with tab_rec:
+                    fig_rec = create_zoned_fig(
+                        f"Since Receipt: {selected_batch_id}", dates, actuals,
+                        exp_rec_min, exp_rec_mid, exp_rec_max,
+                        f"Min SL ({vel_conf_min}%)", "Avg SL (50%)", f"Max SL ({vel_conf_max}%)"
+                    )
+                    st.plotly_chart(fig_rec, use_container_width=True)
+
+                with tab_fs:
+                    fig_fs = create_zoned_fig(
+                        f"Since 1st Sale: {selected_batch_id}", dates, actuals,
+                        exp_fs_min, exp_fs_mid, exp_fs_max,
+                        f"Min SL ({vel_conf_min}%)", "Avg SL (50%)", f"Max SL ({vel_conf_max}%)"
+                    )
+                    st.plotly_chart(fig_fs, use_container_width=True)
+
+                with st.expander("View Batch Trajectory Data Table", expanded=False):
+                    df_traj = pd.DataFrame({
+                        "Date": [d.strftime('%Y-%m-%d') for d in dates],
+                        "Actual Cumulative Sales": [int(x) for x in actuals],
+                        "Min Expected (Receipt)": [int(x) for x in exp_rec_min],
+                        "Avg Expected (Receipt)": [int(x) for x in exp_rec_mid],
+                        "Min Expected (1st Sale)": [int(x) for x in exp_fs_min],
+                        "Avg Expected (1st Sale)": [int(x) for x in exp_fs_mid],
+                    })
+                    st.dataframe(df_traj, use_container_width=True, hide_index=True)
 
     except Exception as e:
         st.error(f"Error processing file: {e}")
