@@ -351,7 +351,7 @@ st.title("⚡ SKU Velocity & Probabilistic Risk Analyzer")
 st.markdown(
     "Upload your baseline demand sheet, determine the **expected cumulative demand band** "
     "(using **Normal scaling**, **Anchor-Window Normal Scaling**, or **Smooth Block Bootstrapping**), "
-    "detect **demand pattern changes** via control-chart breakouts, and run batch-level **Probabilistic Velocity Risk** checks."
+    "detect **demand pattern changes** via control-chart breakouts, and run batch-level **Aging, Lifecycle & Probabilistic Velocity Risk** checks."
 )
 
 # =====================================================================
@@ -717,7 +717,6 @@ if base_file is not None:
 
             st.divider()
 
-
         # =====================================================================
         # SECTION 2: CUMULATIVE ACTUAL SALES VS EXPECTED VELOCITY BAND
         # =====================================================================
@@ -865,18 +864,13 @@ if base_file is not None:
         st.divider()
 
         # =====================================================================
-        # SECTION 3: PROBABILISTIC VELOCITY RISK (BATCH-LEVEL FIFO)
+        # SECTION 3: BATCH-LEVEL AGING & LIFECYCLE + PROBABILISTIC VELOCITY RISK
         # =====================================================================
-        st.subheader("⚡ 3. Probabilistic Velocity Risk")
-        st.write(
-            "Compare actual batch depletion against a probabilistic minimum sales threshold to "
-            "immediately flag stock moving slower than the worst-case statistical expectation."
-        )
-
         if not (base_meta["has_receiving"] and base_meta["has_opening"]):
+            st.subheader("📦 3. Batch-Level Aging & Lifecycle Analysis")
             st.info(
-                "To run batch-level **Probabilistic Velocity Risk**, ensure your baseline sheet includes "
-                "`Opening Balance` and `Receiving` columns."
+                "To run **Batch-Level Aging & Lifecycle Analysis** and **Probabilistic Velocity Risk**, "
+                "ensure your baseline sheet includes `Opening Balance` and `Receiving` columns."
             )
         else:
             df = df_base.copy()
@@ -887,6 +881,148 @@ if base_file is not None:
 
             min_date = df[time_col].min().date()
             max_date = df[time_col].max().date()
+
+            # ---------------------------------------------------------
+            # SECTION 3: BATCH-LEVEL AGING & LIFECYCLE ANALYSIS
+            # ---------------------------------------------------------
+            st.subheader("📦 3. Batch-Level Aging & Lifecycle Analysis")
+            st.write(
+                "Inspect individual inventory batches to track exactly how long they sit before the "
+                "first sale, and how long they take to fully deplete."
+            )
+
+            batch_inspect_date = st.date_input(
+                "Select Date for Batch Analysis",
+                value=max_date,
+                min_value=min_date,
+                max_value=max_date,
+                key="batch_inspector_date"
+            )
+
+            batch_inspect_ts = pd.Timestamp(batch_inspect_date)
+            df_batch_sim = df[df[time_col] <= batch_inspect_ts].copy()
+
+            all_batches = []
+            if not pd.isna(df_batch_sim.loc[0, open_bal_col]) and df_batch_sim.loc[0, open_bal_col] > 0:
+                all_batches.append({
+                    'receive_date': df_batch_sim.loc[0, time_col],
+                    'original_qty': df_batch_sim.loc[0, open_bal_col],
+                    'remaining_qty': df_batch_sim.loc[0, open_bal_col],
+                    'first_sale_date': pd.NaT,
+                    'last_sale_date': pd.NaT,
+                })
+
+            active_batch_idx = 0
+            for _, row in df_batch_sim.iterrows():
+                current_date = row[time_col]
+                demand = row[demand_col]
+                received = row[receiving_col]
+
+                if received > 0:
+                    all_batches.append({
+                        'receive_date': current_date,
+                        'original_qty': received,
+                        'remaining_qty': received,
+                        'first_sale_date': pd.NaT,
+                        'last_sale_date': pd.NaT,
+                    })
+
+                while demand > 0 and active_batch_idx < len(all_batches):
+                    b = all_batches[active_batch_idx]
+                    if b['remaining_qty'] > 0:
+                        if pd.isna(b['first_sale_date']):
+                            b['first_sale_date'] = current_date
+
+                        if b['remaining_qty'] <= demand:
+                            demand -= b['remaining_qty']
+                            b['remaining_qty'] = 0
+                            b['last_sale_date'] = current_date
+                            active_batch_idx += 1
+                        else:
+                            b['remaining_qty'] -= demand
+                            demand = 0
+                    else:
+                        active_batch_idx += 1
+
+            active_records = []
+            depleted_records = []
+
+            for b in all_batches:
+                if b['remaining_qty'] > 0:
+                    curr_age = (batch_inspect_ts - b['receive_date']).days
+                    first_sale_str = b['first_sale_date'].strftime('%Y-%m-%d') if not pd.isna(b['first_sale_date']) else "Not Yet Sold"
+                    pre_sale_age = (b['first_sale_date'] - b['receive_date']).days if not pd.isna(b['first_sale_date']) else None
+                    age_from_first_sale = (batch_inspect_ts - b['first_sale_date']).days if not pd.isna(b['first_sale_date']) else None
+
+                    active_records.append({
+                        "Receipt Date": b['receive_date'].strftime('%Y-%m-%d'),
+                        "Original Qty": int(b['original_qty']),
+                        "Remaining Qty": int(b['remaining_qty']),
+                        "Current Age (Days)": curr_age,
+                        "First Sale Date": first_sale_str,
+                        "Pre-Sale Age (Days)": pre_sale_age,
+                        "Age from First Sale (Days)": age_from_first_sale,
+                    })
+                else:
+                    first_sale_str = b['first_sale_date'].strftime('%Y-%m-%d') if not pd.isna(b['first_sale_date']) else "N/A"
+                    last_sale_str = b['last_sale_date'].strftime('%Y-%m-%d') if not pd.isna(b['last_sale_date']) else "N/A"
+                    pre_sale_age = (b['first_sale_date'] - b['receive_date']).days if not pd.isna(b['first_sale_date']) else None
+                    age_at_depletion = (b['last_sale_date'] - b['receive_date']).days if not pd.isna(b['last_sale_date']) else None
+                    time_to_sell = (
+                        (b['last_sale_date'] - b['first_sale_date']).days
+                        if not pd.isna(b['first_sale_date']) and not pd.isna(b['last_sale_date'])
+                        else None
+                    )
+
+                    depleted_records.append({
+                        "Receipt Date": b['receive_date'].strftime('%Y-%m-%d'),
+                        "Original Qty": int(b['original_qty']),
+                        "First Sale Date": first_sale_str,
+                        "Depletion Date": last_sale_str,
+                        "Pre-Sale Age (Days)": pre_sale_age,
+                        "Age at Depletion (Days)": age_at_depletion,
+                        "Time to Sell (Days)": time_to_sell,
+                    })
+
+            st.markdown("#### 🟢 Active Batches (Current Stock)")
+            if active_records:
+                df_active = pd.DataFrame(active_records)
+                st.dataframe(
+                    df_active.style.format({
+                        "Pre-Sale Age (Days)": "{:.0f}",
+                        "Age from First Sale (Days)": "{:.0f}",
+                    }),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info(f"No active inventory batches remaining on {batch_inspect_date}.")
+
+            st.markdown("#### ⚪ Depleted Batches (Historical Performance)")
+            if depleted_records:
+                df_depleted = pd.DataFrame(depleted_records)
+                st.dataframe(
+                    df_depleted.style.format({
+                        "Pre-Sale Age (Days)": "{:.0f}",
+                        "Age at Depletion (Days)": "{:.0f}",
+                        "Time to Sell (Days)": "{:.0f}",
+                    }),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info(f"No fully depleted batches as of {batch_inspect_date}.")
+
+            st.divider()
+
+            # =====================================================================
+            # SECTION 4: PROBABILISTIC VELOCITY RISK (BATCH-LEVEL FIFO)
+            # =====================================================================
+            st.subheader("⚡ 4. Probabilistic Velocity Risk")
+            st.write(
+                "Compare actual batch depletion against a probabilistic minimum sales threshold to "
+                "immediately flag stock moving slower than the worst-case statistical expectation."
+            )
 
             vel_avg_demand = df[demand_col].mean()
             vel_std_demand = df[demand_col].std()
