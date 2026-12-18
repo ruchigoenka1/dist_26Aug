@@ -76,8 +76,8 @@ grentec_page = st.Page("greentec_data_converter.py", title="Green Tech Data Conv
 gt_data_consolidation = st.Page("gt_data_cons.py", title="Green Tech Data Consolidator", icon="📅")
 
 order_quantity_own_data= st.Page("order_quantity_own_data.py", title="Order Quntity - Own Data", icon="📅")
+velocity_page = st.Page("velocity.py", title="Velocity", icon="📅")
 
 
-
-pg = st.navigation([sim_page, plot_page, compare_page, compare_seasonal_page, demand_page, order_quantity_page, continuous_page, periodic_page, demand_forecasting_page, age_analysis_page, lead_time_scenario, policy_compare_page,cash_conv_page, scen_comp_page, dual_proc_page, grentec_page, gt_data_consolidation, order_quantity_own_data  ])
+pg = st.navigation([sim_page, plot_page, compare_page, compare_seasonal_page, demand_page, order_quantity_page, continuous_page, periodic_page, demand_forecasting_page, age_analysis_page, velocity_page, lead_time_scenario, policy_compare_page,cash_conv_page, scen_comp_page, dual_proc_page, grentec_page, gt_data_consolidation, order_quantity_own_data  ])
 pg.run()
