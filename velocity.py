@@ -45,7 +45,7 @@ def parse_universal_dates(series, preference="Auto-Detect (Day-First Default)"):
         return result.dt.normalize()
 
     raw_str = s_clean[rem_mask].astype(str).str.strip()
-    date_only_str = raw_str.str.replace(r"\\s+\\d{1,2}:\\d{2}(:\\d{2})?(\\.\\d+)?$", "", regex=True)
+    date_only_str = raw_str.str.replace(r"\s+\d{1,2}:\d{2}(:\d{2})?(\.\d+)?$", "", regex=True)
 
     dayfirst_flag = True
     if preference == "Month-First (MM/DD/YYYY)":
@@ -53,7 +53,7 @@ def parse_universal_dates(series, preference="Auto-Detect (Day-First Default)"):
     elif preference == "Day-First (DD/MM/YYYY)":
         dayfirst_flag = True
     else:
-        extracted = date_only_str.str.extract(r"^(\\d{1,4})[/\\-\\.](\\d{1,2})[/\\-\\.](\\d{1,4})$")
+        extracted = date_only_str.str.extract(r"^(\d{1,4})[/\-\.](\d{1,2})[/\-\.](\d{1,4})$")
         valid_parts = extracted.dropna()
         if not valid_parts.empty:
             non_iso = valid_parts[valid_parts[0].str.len() <= 2]
@@ -359,6 +359,33 @@ st.markdown(
 # =====================================================================
 st.subheader("1. Baseline Input Sheet & Demand Distribution")
 
+# ------------------------------------------------
+# Admin Authentication (Sidebar)
+# ------------------------------------------------
+if "is_admin" not in st.session_state:
+    st.session_state["is_admin"] = False
+
+st.sidebar.markdown("### 🔐 Admin Access")
+if not st.session_state["is_admin"]:
+    with st.sidebar.expander("Admin Login", expanded=False):
+        admin_pw = st.text_input("Password", type="password", key="admin_pw_input")
+        if st.button("Login", key="admin_login_btn"):
+            # Uses st.secrets["ADMIN_PASSWORD"] if configured, else defaults to "admin123"
+            expected_pw = st.secrets.get("ADMIN_PASSWORD", "admin123") if hasattr(st, "secrets") else "admin123"
+            if admin_pw == expected_pw:
+                st.session_state["is_admin"] = True
+                st.rerun()
+            else:
+                st.error("Incorrect password.")
+else:
+    st.sidebar.success("✅ Logged in as Admin")
+    if st.sidebar.button("Logout", key="admin_logout_btn"):
+        st.session_state["is_admin"] = False
+        st.rerun()
+
+is_admin = st.session_state["is_admin"]
+st.sidebar.divider()
+
 date_pref = st.sidebar.selectbox(
     "Date Format Order",
     ["Auto-Detect (Day-First Default)", "Day-First (DD/MM/YYYY)", "Month-First (MM/DD/YYYY)"],
@@ -481,10 +508,11 @@ if base_file is not None:
         )
 
         coverage_pct = dist_stats['upper_q'] - dist_stats['lower_q']
-        st.info(
-            f"**Assumed Model:** `{dist_stats['dist_name']}` — {dist_stats['reason']} "
-            f"*(Control band: P{dist_stats['lower_q']:.1f} to P{dist_stats['upper_q']:.1f}, covering {coverage_pct:.1f}% of outcomes)*"
-        )
+        if is_admin:
+            st.info(
+                f"**Model:** `{dist_stats['dist_name']}`  |  "
+                f"**Control Band:** P{dist_stats['lower_q']:.1f} – P{dist_stats['upper_q']:.1f} ({coverage_pct:.1f}%)"
+            )
 
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Effective Avg Daily Demand", f"{dist_stats['effective_avg']:,.2f}")
@@ -510,183 +538,185 @@ if base_file is not None:
         st.divider()
 
         # =====================================================================
-        # SECTION 1B: ROLLING WINDOW STATISTICS SUMMARY (MEAN, STD DEV, COV)
+        # SECTION 1B: ROLLING WINDOW STATISTICS SUMMARY (ADMIN ONLY, COLLAPSIBLE)
         # =====================================================================
-        st.subheader("1B. Rolling Window Statistics Summary (Mean, Std Dev, CoV)")
-        st.write(
-            "Inspect how **Mean**, **Standard Deviation**, and **CoV** evolve as the rolling window "
-            "size increases. Windows stop automatically once fewer than the minimum required rolling windows remain."
-        )
-
-        rw_c1, rw_c2 = st.columns(2)
-        with rw_c1:
-            min_windows_floor = st.number_input(
-                "Minimum Rolling Windows Floor",
-                min_value=5,
-                max_value=500,
-                value=30,
-                step=5,
-                help="If a rolling window size cannot produce at least this many windows from the baseline sample, it is excluded.",
-                key="rw_min_windows_floor",
-            )
-        with rw_c2:
-            rw_step_mode = st.radio(
-                "Window Sizes to Display:",
-                ["Standard Presets (1, 3, 7, 14, 21, 30, ...)", "Every Day (1, 2, 3, ...)"],
-                horizontal=True,
-                key="rw_step_mode",
-            )
-
-        s_rw = pd.Series(baseline_demand_arr, dtype=float)
-        n_sample = len(s_rw)
-        max_valid_w = n_sample - int(min_windows_floor) + 1
-
-        if max_valid_w < 1:
-            st.warning(
-                f"Baseline sample only has **{n_sample} days**, which is fewer than the minimum floor of "
-                f"**{int(min_windows_floor)} windows**. Lower the floor or extend your cut-off date."
-            )
-        else:
-            if rw_step_mode.startswith("Standard Presets"):
-                presets = [1, 2, 3, 5, 7, 10, 14, 21, 28, 30, 45, 60, 90, 120, 150, 180, 270, 365]
-                candidate_windows = [w for w in presets if w <= max_valid_w]
-                if max_valid_w not in candidate_windows:
-                    candidate_windows.append(max_valid_w)
-            else:
-                candidate_windows = list(range(1, max_valid_w + 1))
-
-            rw_rows = []
-            for w in candidate_windows:
-                roll_vals = s_rw.rolling(window=w).sum().dropna()
-                n_win = len(roll_vals)
-                if n_win < int(min_windows_floor):
-                    break
-                w_mean = float(roll_vals.mean())
-                w_std = float(roll_vals.std(ddof=1)) if n_win > 1 else 0.0
-                w_cov = (w_std / w_mean) if w_mean > 0 else 0.0
-                rw_rows.append({
-                    "Window (Days)": w,
-                    "# Rolling Windows": n_win,
-                    "Mean": round(w_mean, 2),
-                    "Std Dev": round(w_std, 2),
-                    "CoV": round(w_cov, 3),
-                })
-
-            st.caption(
-                f"Showing **{len(rw_rows)}** valid window size(s) up to **{max_valid_w} days** "
-                f"(out of {n_sample} baseline days) meeting the ≥ **{int(min_windows_floor)}** rolling windows floor."
-            )
-            df_rw = pd.DataFrame(rw_rows)
-            st.dataframe(df_rw, use_container_width=True, hide_index=True)
-
-            # CoV vs. Rolling Window Size Chart
-            fig_cov = go.Figure()
-            fig_cov.add_trace(go.Scatter(
-                x=df_rw["Window (Days)"],
-                y=df_rw["CoV"],
-                mode='lines+markers',
-                name="CoV",
-                line=dict(color='#3399ff', width=2.5),
-                marker=dict(size=7, color='#3399ff'),
-            ))
-            fig_cov.add_hline(
-                y=0.5,
-                line_dash="dash",
-                line_color="rgba(255, 200, 0, 0.85)",
-                annotation_text="Normal Cutoff (CoV = 0.5)",
-                annotation_position="top right",
-            )
-            fig_cov.update_layout(
-                title="CoV vs. Rolling Window Size",
-                xaxis_title="Rolling Window (Days)",
-                yaxis_title="CoV (Std Dev / Mean)",
-                height=340,
-            )
-            st.plotly_chart(style_plotly_fig(fig_cov), use_container_width=True)
-
-            # Specific Rolling Window Distribution Histogram
-            st.markdown("##### Distribution for a Specific Rolling Window")
-            d_col1, d_col2, d_col3 = st.columns([1.2, 1.3, 1.0])
-            with d_col1:
-                default_dist_w = 30 if max_valid_w >= 30 else min(7, max_valid_w)
-                dist_window = st.number_input(
-                    "Select Rolling Window (Days)",
-                    min_value=1,
-                    max_value=int(max_valid_w),
-                    value=int(default_dist_w),
-                    step=1,
-                    key="rw_dist_window",
-                )
-            with d_col2:
-                bin_mode = st.radio(
-                    "Binning Method",
-                    ["Number of Bins", "Bin Width"],
-                    horizontal=True,
-                    key="rw_bin_mode",
+        if is_admin:
+            with st.expander("📊 1B. Rolling Window Statistics Summary (Mean, Std Dev, CoV)", expanded=False):
+                st.write(
+                    "Inspect how **Mean**, **Standard Deviation**, and **CoV** evolve as the rolling window "
+                    "size increases. Windows stop automatically once fewer than the minimum required rolling windows remain."
                 )
 
-            dist_vals = s_rw.rolling(window=int(dist_window)).sum().dropna().values
-            d_mean = float(np.mean(dist_vals))
-            d_std = float(np.std(dist_vals, ddof=1)) if len(dist_vals) > 1 else 0.0
-            d_min = float(np.min(dist_vals))
-            d_max = float(np.max(dist_vals))
-
-            with d_col3:
-                if bin_mode == "Number of Bins":
-                    n_bins = st.number_input(
-                        "Number of Bins",
+                rw_c1, rw_c2 = st.columns(2)
+                with rw_c1:
+                    min_windows_floor = st.number_input(
+                        "Minimum Rolling Windows Floor",
                         min_value=5,
-                        max_value=100,
-                        value=20,
-                        step=1,
-                        key="rw_num_bins",
+                        max_value=500,
+                        value=30,
+                        step=5,
+                        help="If a rolling window size cannot produce at least this many windows from the baseline sample, it is excluded.",
+                        key="rw_min_windows_floor",
                     )
-                    xbins_cfg = None
-                    nbinsx_cfg = int(n_bins)
+                with rw_c2:
+                    rw_step_mode = st.radio(
+                        "Window Sizes to Display:",
+                        ["Standard Presets (1, 3, 7, 14, 21, 30, ...)", "Every Day (1, 2, 3, ...)"],
+                        horizontal=True,
+                        key="rw_step_mode",
+                    )
+
+                s_rw = pd.Series(baseline_demand_arr, dtype=float)
+                n_sample = len(s_rw)
+                max_valid_w = n_sample - int(min_windows_floor) + 1
+
+                if max_valid_w < 1:
+                    st.warning(
+                        f"Baseline sample only has **{n_sample} days**, which is fewer than the minimum floor of "
+                        f"**{int(min_windows_floor)} windows**. Lower the floor or extend your cut-off date."
+                    )
                 else:
-                    default_bw = max(1.0, round((d_max - d_min) / 20.0, 1)) if d_max > d_min else 10.0
-                    bin_width = st.number_input(
-                        "Bin Width (Units)",
-                        min_value=0.1,
-                        value=float(default_bw),
-                        step=1.0,
-                        key="rw_bin_width",
+                    if rw_step_mode.startswith("Standard Presets"):
+                        presets = [1, 2, 3, 5, 7, 10, 14, 21, 28, 30, 45, 60, 90, 120, 150, 180, 270, 365]
+                        candidate_windows = [w for w in presets if w <= max_valid_w]
+                        if max_valid_w not in candidate_windows:
+                            candidate_windows.append(max_valid_w)
+                    else:
+                        candidate_windows = list(range(1, max_valid_w + 1))
+
+                    rw_rows = []
+                    for w in candidate_windows:
+                        roll_vals = s_rw.rolling(window=w).sum().dropna()
+                        n_win = len(roll_vals)
+                        if n_win < int(min_windows_floor):
+                            break
+                        w_mean = float(roll_vals.mean())
+                        w_std = float(roll_vals.std(ddof=1)) if n_win > 1 else 0.0
+                        w_cov = (w_std / w_mean) if w_mean > 0 else 0.0
+                        rw_rows.append({
+                            "Window (Days)": w,
+                            "# Rolling Windows": n_win,
+                            "Mean": round(w_mean, 2),
+                            "Std Dev": round(w_std, 2),
+                            "CoV": round(w_cov, 3),
+                        })
+
+                    st.caption(
+                        f"Showing **{len(rw_rows)}** valid window size(s) up to **{max_valid_w} days** "
+                        f"(out of {n_sample} baseline days) meeting the ≥ **{int(min_windows_floor)}** rolling windows floor."
                     )
-                    xbins_cfg = dict(size=float(bin_width))
-                    nbinsx_cfg = None
+                    df_rw = pd.DataFrame(rw_rows)
+                    st.dataframe(df_rw, use_container_width=True, hide_index=True)
 
-            fig_dist = go.Figure()
-            fig_dist.add_trace(go.Histogram(
-                x=dist_vals,
-                nbinsx=nbinsx_cfg,
-                xbins=xbins_cfg,
-                name=f"{int(dist_window)}-Day Sum",
-                marker_color='rgba(0, 204, 150, 0.72)',
-                marker_line=dict(color='#00CC96', width=1),
-            ))
-            fig_dist.add_vline(
-                x=d_mean,
-                line_dash="dash",
-                line_color="#ffffff",
-                annotation_text=f"Mean: {d_mean:,.1f}",
-                annotation_position="top right",
-            )
-            fig_dist.update_layout(
-                title=f"Distribution of {int(dist_window)}-Day Rolling Demand ({len(dist_vals)} windows)",
-                xaxis_title=f"{int(dist_window)}-Day Cumulative Demand (Units)",
-                yaxis_title="Frequency (Number of Windows)",
-                bargap=0.05,
-                height=340,
-            )
-            st.plotly_chart(style_plotly_fig(fig_dist), use_container_width=True)
+                    # CoV vs. Rolling Window Size Chart
+                    fig_cov = go.Figure()
+                    fig_cov.add_trace(go.Scatter(
+                        x=df_rw["Window (Days)"],
+                        y=df_rw["CoV"],
+                        mode='lines+markers',
+                        name="CoV",
+                        line=dict(color='#3399ff', width=2.5),
+                        marker=dict(size=7, color='#3399ff'),
+                    ))
+                    fig_cov.add_hline(
+                        y=0.5,
+                        line_dash="dash",
+                        line_color="rgba(255, 200, 0, 0.85)",
+                        annotation_text="Normal Cutoff (CoV = 0.5)",
+                        annotation_position="top right",
+                    )
+                    fig_cov.update_layout(
+                        title="CoV vs. Rolling Window Size",
+                        xaxis_title="Rolling Window (Days)",
+                        yaxis_title="CoV (Std Dev / Mean)",
+                        height=340,
+                    )
+                    st.plotly_chart(style_plotly_fig(fig_cov), use_container_width=True)
 
-            ds1, ds2, ds3, ds4 = st.columns(4)
-            ds1.metric("Mean", f"{d_mean:,.2f}")
-            ds2.metric("Std Dev", f"{d_std:,.2f}")
-            ds3.metric("CoV", f"{(d_std / d_mean) if d_mean > 0 else 0:.3f}")
-            ds4.metric("Min / Max", f"{d_min:,.0f} / {d_max:,.0f}")
+                    # Specific Rolling Window Distribution Histogram
+                    st.markdown("##### Distribution for a Specific Rolling Window")
+                    d_col1, d_col2, d_col3 = st.columns([1.2, 1.3, 1.0])
+                    with d_col1:
+                        default_dist_w = 30 if max_valid_w >= 30 else min(7, max_valid_w)
+                        dist_window = st.number_input(
+                            "Select Rolling Window (Days)",
+                            min_value=1,
+                            max_value=int(max_valid_w),
+                            value=int(default_dist_w),
+                            step=1,
+                            key="rw_dist_window",
+                        )
+                    with d_col2:
+                        bin_mode = st.radio(
+                            "Binning Method",
+                            ["Number of Bins", "Bin Width"],
+                            horizontal=True,
+                            key="rw_bin_mode",
+                        )
 
-        st.divider()
+                    dist_vals = s_rw.rolling(window=int(dist_window)).sum().dropna().values
+                    d_mean = float(np.mean(dist_vals))
+                    d_std = float(np.std(dist_vals, ddof=1)) if len(dist_vals) > 1 else 0.0
+                    d_min = float(np.min(dist_vals))
+                    d_max = float(np.max(dist_vals))
+
+                    with d_col3:
+                        if bin_mode == "Number of Bins":
+                            n_bins = st.number_input(
+                                "Number of Bins",
+                                min_value=5,
+                                max_value=100,
+                                value=20,
+                                step=1,
+                                key="rw_num_bins",
+                            )
+                            xbins_cfg = None
+                            nbinsx_cfg = int(n_bins)
+                        else:
+                            default_bw = max(1.0, round((d_max - d_min) / 20.0, 1)) if d_max > d_min else 10.0
+                            bin_width = st.number_input(
+                                "Bin Width (Units)",
+                                min_value=0.1,
+                                value=float(default_bw),
+                                step=1.0,
+                                key="rw_bin_width",
+                            )
+                            xbins_cfg = dict(size=float(bin_width))
+                            nbinsx_cfg = None
+
+                    fig_dist = go.Figure()
+                    fig_dist.add_trace(go.Histogram(
+                        x=dist_vals,
+                        nbinsx=nbinsx_cfg,
+                        xbins=xbins_cfg,
+                        name=f"{int(dist_window)}-Day Sum",
+                        marker_color='rgba(0, 204, 150, 0.72)',
+                        marker_line=dict(color='#00CC96', width=1),
+                    ))
+                    fig_dist.add_vline(
+                        x=d_mean,
+                        line_dash="dash",
+                        line_color="#ffffff",
+                        annotation_text=f"Mean: {d_mean:,.1f}",
+                        annotation_position="top right",
+                    )
+                    fig_dist.update_layout(
+                        title=f"Distribution of {int(dist_window)}-Day Rolling Demand ({len(dist_vals)} windows)",
+                        xaxis_title=f"{int(dist_window)}-Day Cumulative Demand (Units)",
+                        yaxis_title="Frequency (Number of Windows)",
+                        bargap=0.05,
+                        height=340,
+                    )
+                    st.plotly_chart(style_plotly_fig(fig_dist), use_container_width=True)
+
+                    ds1, ds2, ds3, ds4 = st.columns(4)
+                    ds1.metric("Mean", f"{d_mean:,.2f}")
+                    ds2.metric("Std Dev", f"{d_std:,.2f}")
+                    ds3.metric("CoV", f"{(d_std / d_mean) if d_mean > 0 else 0:.3f}")
+                    ds4.metric("Min / Max", f"{d_min:,.0f} / {d_max:,.0f}")
+
+            st.divider()
+
 
         # =====================================================================
         # SECTION 2: CUMULATIVE ACTUAL SALES VS EXPECTED VELOCITY BAND
@@ -894,7 +924,7 @@ if base_file is not None:
                 model_mode=model_mode,
                 anchor_window=int(anchor_window),
             )
-            st.caption(f"🤖 **Model:** `{vel_stats['dist_name']}` — {vel_stats['reason']}")
+            st.caption(f"🤖 **Model:** `{vel_stats['dist_name']}`")
             hist_min_expected = hist_exp_min
 
             # PART A: Point-in-Time Velocity Snapshot
