@@ -544,7 +544,7 @@ if final_df is not None and not final_df.empty:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
-    # SECTION 3: Visual Impact Dashboard (Two Separate Rows + Zoomed Difference)
+    # SECTION 3: Visual Impact Dashboard (Two Separate Rows + Difference Bar)
     with st.expander("3. Visual Impact Dashboard", expanded=True):
         all_skus = final_df["SKU Name"].tolist()
         selected_skus = st.multiselect(
@@ -590,52 +590,42 @@ if final_df is not None and not final_df.empty:
                     delta_color="normal",
                 )
 
-            # Row 1: Average Inventory Qty (Historical vs. Simulated)
+            # Row 1: Average Inventory Qty (Historical vs. Simulated + Difference)
             st.subheader("Average Inventory: Historical vs. Simulated (Qty)")
+            inv_saving = dash_df["Inv Saving (Qty)"].round(0)
             fig_inv = go.Figure()
             fig_inv.add_trace(go.Bar(
                 x=dash_df["SKU Name"],
                 y=dash_df["Hist Avg Inv (Qty)"],
                 name="Hist Avg Inv (Qty)",
                 marker_color="#7CC4FA",
+                text=[f"{v:,.0f}" for v in dash_df["Hist Avg Inv (Qty)"]],
+                textposition="outside",
             ))
             fig_inv.add_trace(go.Bar(
                 x=dash_df["SKU Name"],
                 y=dash_df["Sim Avg Inv (Qty)"],
                 name="Sim Avg Inv (Qty)",
                 marker_color="#0068C9",
+                text=[f"{v:,.0f}" for v in dash_df["Sim Avg Inv (Qty)"]],
+                textposition="outside",
+            ))
+            fig_inv.add_trace(go.Bar(
+                x=dash_df["SKU Name"],
+                y=inv_saving,
+                name="Saving / Diff (Hist − Sim)",
+                marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in inv_saving],
+                text=[f"{v:+,.0f}" for v in inv_saving],
+                textposition="outside",
             ))
             fig_inv.update_layout(barmode="group", yaxis_title="Units")
             st.plotly_chart(style_plotly_fig(fig_inv), use_container_width=True)
 
-            # Zoomed Y-axis range for Fill Rate so small differences stand out clearly
+            # Row 2: Fill Rate % Line Trend (Full Width, Zoomed Axis)
             min_fr = float(min(dash_df["Simulated Fill Rate %"].min(), dash_df["Hist Fill Rate %"].min()))
             zoom_floor = max(0.0, min_fr - 2.0) if min_fr < 100.0 else 95.0
             fr_y_range = [zoom_floor, 100.5]
 
-            # Row 2: Fill Rate % Bar Comparison (Full Width, Zoomed Axis)
-            st.subheader("Fill Rate %: Historical (100%) vs. Simulated — Bar Comparison")
-            fig_fr_bar = go.Figure()
-            fig_fr_bar.add_trace(go.Bar(
-                x=dash_df["SKU Name"],
-                y=dash_df["Hist Fill Rate %"],
-                name="Hist Fill Rate %",
-                marker_color="#7CC4FA",
-                text=[f"{v:.2f}%" for v in dash_df["Hist Fill Rate %"]],
-                textposition="outside",
-            ))
-            fig_fr_bar.add_trace(go.Bar(
-                x=dash_df["SKU Name"],
-                y=dash_df["Simulated Fill Rate %"],
-                name="Simulated Fill Rate %",
-                marker_color="#0068C9",
-                text=[f"{v:.2f}%" for v in dash_df["Simulated Fill Rate %"]],
-                textposition="outside",
-            ))
-            fig_fr_bar.update_layout(barmode="group", yaxis_title="Fill Rate (%)")
-            st.plotly_chart(style_plotly_fig(fig_fr_bar, y_range=fr_y_range), use_container_width=True)
-
-            # Row 3: Fill Rate % Line Trend (Full Width, Zoomed Axis + Gap Annotation)
             st.subheader("Fill Rate %: Historical vs. Simulated — Line Trend")
             fig_fr_line = go.Figure()
             fig_fr_line.add_trace(go.Scatter(
@@ -659,37 +649,35 @@ if final_df is not None and not final_df.empty:
             fig_fr_line.update_layout(yaxis_title="Fill Rate (%)")
             st.plotly_chart(style_plotly_fig(fig_fr_line, y_range=fr_y_range), use_container_width=True)
 
-            # Fill Rate Difference (Simulated - Historical)
-            st.subheader("Fill Rate Difference (Simulated − Historical % pts)")
-            fr_diff = (dash_df["Simulated Fill Rate %"] - dash_df["Hist Fill Rate %"]).round(2)
-            fig_fr_diff = go.Figure()
-            fig_fr_diff.add_trace(go.Bar(
-                x=dash_df["SKU Name"],
-                y=fr_diff,
-                name="Difference (% pts)",
-                marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in fr_diff],
-                text=[f"{v:+.2f}%" for v in fr_diff],
-                textposition="outside",
-            ))
-            fig_fr_diff.update_layout(yaxis_title="Difference (% pts)")
-            st.plotly_chart(style_plotly_fig(fig_fr_diff), use_container_width=True)
-
-            # Optional: Inventory Value Comparison
+            # Optional Row 3: Inventory Value Comparison (with Difference)
             if dash_df["Hist Avg Inv (Value)"].notna().any():
                 st.subheader("Average Inventory Value: Historical vs. Simulated")
                 val_df = dash_df.dropna(subset=["Hist Avg Inv (Value)"])
+                val_saving = val_df["Inv Saving (Value)"].round(0)
                 fig_val = go.Figure()
                 fig_val.add_trace(go.Bar(
                     x=val_df["SKU Name"],
                     y=val_df["Hist Avg Inv (Value)"],
                     name="Hist Avg Inv (Value)",
                     marker_color="#7CC4FA",
+                    text=[f"{v:,.0f}" for v in val_df["Hist Avg Inv (Value)"]],
+                    textposition="outside",
                 ))
                 fig_val.add_trace(go.Bar(
                     x=val_df["SKU Name"],
                     y=val_df["Sim Avg Inv (Value)"],
                     name="Sim Avg Inv (Value)",
                     marker_color="#0068C9",
+                    text=[f"{v:,.0f}" for v in val_df["Sim Avg Inv (Value)"]],
+                    textposition="outside",
+                ))
+                fig_val.add_trace(go.Bar(
+                    x=val_df["SKU Name"],
+                    y=val_saving,
+                    name="Saving / Diff (Hist − Sim)",
+                    marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in val_saving],
+                    text=[f"{v:+,.0f}" for v in val_saving],
+                    textposition="outside",
                 ))
                 fig_val.update_layout(barmode="group", yaxis_title="Value")
                 st.plotly_chart(style_plotly_fig(fig_val), use_container_width=True)
