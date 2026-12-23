@@ -3,12 +3,13 @@ import os
 import numpy as np
 import pandas as pd
 import streamlit as st
+from openpyxl.styles import Alignment, Font, PatternFill
 
-st.set_page_config(page_title="Participant SKU Ordering & Target Level Tool", layout="wide")
-st.title("SKU Demand Summary & Ordering Together Planner")
+st.set_page_config(page_title="Participant SKU Ordering & Inventory Dashboard", layout="wide")
+st.title("SKU Demand Summary, Ordering Planner & Impact Dashboard")
 st.caption(
-    "Upload one file per SKU (Excel or CSV). The SKU Name is picked automatically from the file name. "
-    "Edit Lead Time, Review Period, MOQ, Ordering Category, and Service Level to calculate Target Levels, Avg Order Size, and Suggested Review Period."
+    "Upload one file per SKU (Excel or CSV) — SKU Name is picked from the file name. "
+    "Edit parameters inline or download/re-upload the Excel template to compare Historical vs. Simulated inventory, savings, and fill rates."
 )
 
 REQUIRED_COLS = {"Date", "Opening Balance", "Demand/Sales", "Receiving", "Closing Balance"}
@@ -37,7 +38,7 @@ def extract_sku_metrics(df: pd.DataFrame, sku_name: str) -> tuple[dict, np.ndarr
         Closing_Balance=("Closing Balance", "last"),
     )
 
-    # Reindex to continuous calendar days so non-transaction days count as 0 demand
+    # Reindex to continuous calendar days so gaps count as 0 demand & carry closing balance
     full_idx = pd.date_range(daily["Date"].min(), daily["Date"].max(), freq="D")
     daily = daily.set_index("Date").reindex(full_idx)
     daily.index.name = "Date"
@@ -45,32 +46,37 @@ def extract_sku_metrics(df: pd.DataFrame, sku_name: str) -> tuple[dict, np.ndarr
     daily["Closing_Balance"] = daily["Closing_Balance"].ffill().fillna(0.0)
     daily["Is_Stockout"] = daily["Closing_Balance"] <= 0
 
-    in_stock_series = daily.loc[~daily["Is_Stockout"], "Demand"].to_numpy(dtype=float)
-    total_demand = float(daily["Demand"].sum())
-    in_stock_days = max(len(in_stock_series), 1)
+    total_days = max(len(daily), 1)
+    in_stock_mask = ~daily["Is_Stockout"]
+    in_stock_days = int(in_stock_mask.sum())
+    in_stock_series = daily.loc[in_stock_mask, "Demand"].to_numpy(dtype=float)
 
-    avg_demand = total_demand / in_stock_days
+    total_demand = float(daily["Demand"].sum())
+    avg_demand = total_demand / max(in_stock_days, 1)
     std_demand = float(np.std(in_stock_series, ddof=1)) if len(in_stock_series) > 1 else 0.0
     cov = (std_demand / avg_demand) if avg_demand > 0 else 0.0
+
+    hist_avg_inv_qty = float(daily["Closing_Balance"].clip(lower=0).mean())
+    hist_fill_rate_pct = (in_stock_days / total_days) * 100.0
 
     row = {
         "SKU Name": sku_name,
         "Average Demand": round(avg_demand, 2),
         "CoV": round(cov, 2),
-        "_total_demand": total_demand,  # Internal helper for Value Contrib
+        "Unit Value": 0.0,
+        "Value Contrib %": 0.0,
         "Lead Time": 0,
         "Review Period": 0,
         "MOQ if any": 0,
-        "Suggested Review Period": 0,
-        "Avg Order Size": 0,
         "Ordering Category": "",
         "Service Level": 95.0,
-        "Target Level": 0,
+        "Hist Avg Inv (Qty)": round(hist_avg_inv_qty, 0),
+        "Hist Fill Rate %": round(hist_fill_rate_pct, 2),
     }
     return row, in_stock_series
 
 
-def block_bootstrap_target_level(
+def block_bootstrap_target_and_ss(
     daily_demand: np.ndarray,
     protection_days: int,
     service_level_pct: float,
@@ -78,9 +84,10 @@ def block_bootstrap_target_level(
     block_size: int = 7,
     n_sims: int = 10000,
     seed: int = 42,
-) -> int:
+) -> tuple[int, float]:
+    """Returns (Target Level S, Safety Stock) using fixed-seed Block Bootstrapping."""
     if protection_days <= 0 or len(daily_demand) == 0:
-        return 0
+        return 0, 0.0
 
     rng = np.random.default_rng(seed)
     n = len(daily_demand)
@@ -93,28 +100,54 @@ def block_bootstrap_target_level(
     idx = (starts[:, :, None] + offsets[None, None, :]).reshape(n_sims, -1)[:, :protection_days]
     sim_totals = daily_demand[idx].sum(axis=1)
 
+    mean_demand = float(sim_totals.mean())
     target = float(np.percentile(sim_totals, np.clip(service_level_pct, 50.0, 99.9)))
+    ss = max(0.0, target - mean_demand)
     if moq > 0:
         target = max(target, moq)
-    return int(np.ceil(target))
+    return int(np.ceil(target)), ss
 
 
-def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "SKU_Target_Levels") -> bytes:
+def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "SKU_Data", editable_cols: set | None = None) -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
         df.to_excel(writer, index=False, sheet_name=sheet_name)
+        ws = writer.sheets[sheet_name]
+        bold_font = Font(bold=True)
+        input_fill = PatternFill(start_color="FFF4CC", end_color="FFF4CC", fill_type="solid")
+        calc_fill = PatternFill(start_color="E8F1F8", end_color="E8F1F8", fill_type="solid")
+
+        for col_idx, col_name in enumerate(df.columns, start=1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.font = bold_font
+            cell.alignment = Alignment(horizontal="center", wrap_text=True)
+            if editable_cols and col_name in editable_cols:
+                cell.fill = input_fill
+            else:
+                cell.fill = calc_fill
+            ws.column_dimensions[cell.column_letter].width = max(15, len(col_name) + 3)
+
+        ws.freeze_panes = "B2"  # Freeze first column (SKU Name) & header row in Excel too
     return buf.getvalue()
 
 
+def style_savings(val):
+    if pd.isna(val) or val == 0:
+        return ""
+    if val > 0:
+        return "background-color: #d4edda; color: #155724; font-weight: 600;"
+    return "background-color: #f8d7da; color: #721c24; font-weight: 600;"
+
+
 # ---------------------------------------------------------
-# SECTION 1: Upload SKU Files & Editable Table
+# SECTION 1: Upload SKU Files, Edit/Re-upload Template & Results
 # ---------------------------------------------------------
 st.header("1. Upload SKU Files & Set Parameters")
 
 c1, c2 = st.columns([3, 1])
 with c1:
     uploaded_files = st.file_uploader(
-        "Upload one or more SKU files (.xlsx or .csv) — file name = SKU Name",
+        "Upload one or more raw SKU files (.xlsx or .csv) — file name = SKU Name",
         type=["xlsx", "csv"],
         accept_multiple_files=True,
     )
@@ -122,11 +155,36 @@ with c2:
     block_size = st.number_input(
         "Block Size (Days)",
         min_value=1, max_value=30, value=7, step=1,
-        help="Contiguous block size for Block Bootstrapping (10,000 sims, fixed seed=42).",
+        help="Contiguous block size for Block Bootstrapping (10,000 sims, seed=42).",
     )
 
 if "participant_daily_map" not in st.session_state:
     st.session_state["participant_daily_map"] = {}
+
+EDITABLE_COLS = [
+    "Unit Value",
+    "Value Contrib %",
+    "Lead Time",
+    "Review Period",
+    "MOQ if any",
+    "Ordering Category",
+    "Service Level",
+]
+
+TEMPLATE_COLS = [
+    "SKU Name",
+    "Average Demand",
+    "CoV",
+    "Unit Value",
+    "Value Contrib %",
+    "Lead Time",
+    "Review Period",
+    "MOQ if any",
+    "Ordering Category",
+    "Service Level",
+    "Hist Avg Inv (Qty)",
+    "Hist Fill Rate %",
+]
 
 if uploaded_files:
     rows = []
@@ -155,80 +213,83 @@ if uploaded_files:
         base_df = pd.DataFrame(rows)
         st.session_state["participant_daily_map"] = daily_map
 
-        # Compute Value Contrib % (volume share)
-        grand_total = base_df["_total_demand"].sum()
-        base_df["Value Contrib"] = np.where(
-            grand_total > 0, (base_df["_total_demand"] / grand_total) * 100.0, 0.0
-        ).round(2)
+        # Downloadable Excel input template (frozen first column + highlighted yellow editable columns)
+        st.download_button(
+            label="📥 Download Input Template (.xlsx) to Fill in Excel",
+            data=to_excel_bytes(base_df[TEMPLATE_COLS], sheet_name="SKU_Inputs", editable_cols=set(EDITABLE_COLS)),
+            file_name="SKU_Input_Template.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
 
-        ordered_cols = [
-            "SKU Name",
-            "Average Demand",
-            "CoV",
-            "Value Contrib",
-            "Lead Time",
-            "Review Period",
-            "MOQ if any",
-            "Suggested Review Period",
-            "Avg Order Size",
-            "Ordering Category",
-            "Service Level",
-            "Target Level",
-        ]
+        input_mode = st.radio(
+            "Choose how to update input columns:",
+            ["Edit directly in table below", "Re-upload completed Excel template"],
+            horizontal=True,
+        )
 
-        st.subheader("Edit Input Columns (Lead Time, Review Period, MOQ, Ordering Category, Service Level)")
+        if input_mode == "Re-upload completed Excel template":
+            filled_tpl = st.file_uploader(
+                "Upload completed `SKU_Input_Template.xlsx`",
+                type=["xlsx"],
+                key="filled_template",
+            )
+            if filled_tpl:
+                uploaded_inputs = pd.read_excel(filled_tpl, sheet_name=0)
+                # Merge user-filled columns onto base_df by SKU Name so auto-calculated metrics stay intact
+                merge_cols = ["SKU Name"] + [c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
+                working_df = base_df.drop(columns=[c for c in EDITABLE_COLS if c in uploaded_inputs.columns]).merge(
+                    uploaded_inputs[merge_cols], on="SKU Name", how="left"
+                )
+            else:
+                working_df = base_df.copy()
+        else:
+            working_df = base_df.copy()
+
+        st.subheader("Edit Input Columns (First Column Frozen)")
         edited_df = st.data_editor(
-            base_df[ordered_cols],
+            working_df[TEMPLATE_COLS],
             use_container_width=True,
             hide_index=True,
-            disabled=[
-                "SKU Name",
-                "Average Demand",
-                "CoV",
-                "Value Contrib",
-                "Suggested Review Period",
-                "Avg Order Size",
-                "Target Level",
-            ],
+            disabled=["SKU Name", "Average Demand", "CoV", "Hist Avg Inv (Qty)", "Hist Fill Rate %"],
             column_config={
-                "Value Contrib": st.column_config.NumberColumn("Value Contrib (%)", format="%.2f%%"),
+                "SKU Name": st.column_config.TextColumn("SKU Name", pinned=True),
+                "Unit Value": st.column_config.NumberColumn("Unit Value", min_value=0.0, format="%.2f"),
+                "Value Contrib %": st.column_config.NumberColumn(
+                    "Value Contrib (%)", min_value=0.0, max_value=100.0, format="%.2f%%"
+                ),
                 "Lead Time": st.column_config.NumberColumn("Lead Time (Days)", min_value=0, step=1),
                 "Review Period": st.column_config.NumberColumn("Review Period (Days)", min_value=0, step=1),
                 "MOQ if any": st.column_config.NumberColumn("MOQ if any", min_value=0, step=1),
-                "Suggested Review Period": st.column_config.NumberColumn(
-                    "Suggested Review Period (Days)",
-                    help="MOQ ÷ Average Demand (rounded up). Falls back to current Review Period if MOQ = 0.",
-                    format="%d",
-                ),
-                "Avg Order Size": st.column_config.NumberColumn(
-                    "Avg Order Size (Units)",
-                    help="Expected quantity per order: max(MOQ, Average Demand × Review Period).",
-                    format="%d",
-                ),
                 "Ordering Category": st.column_config.TextColumn(
                     "Ordering Category",
-                    help="Group SKUs ordered together (e.g., Vendor A, Weekly PO). Leave blank for Unassigned.",
+                    help="Group SKUs ordered together. Leave blank for Unassigned.",
                 ),
                 "Service Level": st.column_config.NumberColumn(
                     "Service Level (%)", min_value=50.0, max_value=99.9, step=0.5, format="%.1f%%"
                 ),
-                "Target Level": st.column_config.NumberColumn("Target Level (Units)", format="%d"),
+                "Hist Fill Rate %": st.column_config.NumberColumn("Hist Fill Rate (%)", format="%.2f%%"),
             },
         )
 
-        # Calculate Target Level via Block Bootstrapping over (Lead Time + Review Period)
+        # ---------------------------------------------------------
+        # Compute Derived Policy, Simulated Inventory & Savings
+        # ---------------------------------------------------------
         final_df = edited_df.copy()
         target_levels = []
+        sim_avg_inv_qty_list = []
+
         for _, r in final_df.iterrows():
             sku = r["SKU Name"]
+            add = float(pd.to_numeric(r["Average Demand"], errors="coerce") or 0.0)
             lt = int(pd.to_numeric(r["Lead Time"], errors="coerce") or 0)
             rp = int(pd.to_numeric(r["Review Period"], errors="coerce") or 0)
-            moq = float(pd.to_numeric(r["MOQ if any"], errors="coerce") or 0)
+            moq = float(pd.to_numeric(r["MOQ if any"], errors="coerce") or 0.0)
             sl = float(pd.to_numeric(r["Service Level"], errors="coerce") or 95.0)
             protection_days = lt + rp
 
+            avg_order_qty = max(moq, add * rp)
             if protection_days > 0 and sku in daily_map:
-                tl = block_bootstrap_target_level(
+                tl, ss = block_bootstrap_target_and_ss(
                     daily_demand=daily_map[sku],
                     protection_days=protection_days,
                     service_level_pct=sl,
@@ -237,25 +298,46 @@ if uploaded_files:
                     n_sims=10000,
                     seed=42,
                 )
+                # Periodic review average inventory ≈ Safety Stock + 0.5 * Avg Order Size
+                sim_avg_inv = ss + 0.5 * avg_order_qty
             else:
                 tl = 0
+                sim_avg_inv = 0.0
+
             target_levels.append(tl)
+            sim_avg_inv_qty_list.append(round(sim_avg_inv, 0))
 
-        final_df["Target Level"] = target_levels
-
-        # Calculate Avg Order Size & Suggested Review Period
-        avg_dem_arr = pd.to_numeric(final_df["Average Demand"], errors="coerce").fillna(0)
-        rp_arr = pd.to_numeric(final_df["Review Period"], errors="coerce").fillna(0)
-        moq_arr = pd.to_numeric(final_df["MOQ if any"], errors="coerce").fillna(0)
-
-        final_df["Avg Order Size"] = np.ceil(
-            np.maximum(moq_arr, avg_dem_arr * rp_arr)
-        ).astype(int)
+        avg_dem_arr = pd.to_numeric(final_df["Average Demand"], errors="coerce").fillna(0.0)
+        rp_arr = pd.to_numeric(final_df["Review Period"], errors="coerce").fillna(0.0)
+        moq_arr = pd.to_numeric(final_df["MOQ if any"], errors="coerce").fillna(0.0)
+        unit_val_arr = pd.to_numeric(final_df["Unit Value"], errors="coerce").fillna(0.0)
+        has_value = unit_val_arr > 0
 
         final_df["Suggested Review Period"] = np.where(
             (moq_arr > 0) & (avg_dem_arr > 0),
             np.ceil(moq_arr / avg_dem_arr).astype(int),
             rp_arr.astype(int),
+        )
+        final_df["Avg Order Size"] = np.ceil(np.maximum(moq_arr, avg_dem_arr * rp_arr)).astype(int)
+        final_df["Target Level"] = target_levels
+        final_df["Sim Avg Inv (Qty)"] = sim_avg_inv_qty_list
+        final_df["Target Fill Rate %"] = pd.to_numeric(final_df["Service Level"], errors="coerce").fillna(95.0).round(2)
+
+        # Quantity Savings (Positive = Reduction / Saving)
+        final_df["Inv Saving (Qty)"] = (
+            pd.to_numeric(final_df["Hist Avg Inv (Qty)"], errors="coerce").fillna(0.0)
+            - final_df["Sim Avg Inv (Qty)"]
+        ).round(0)
+
+        # Value columns ONLY calculated if Unit Value > 0
+        final_df["Hist Avg Inv (Value)"] = np.where(
+            has_value, (final_df["Hist Avg Inv (Qty)"] * unit_val_arr).round(0), np.nan
+        )
+        final_df["Sim Avg Inv (Value)"] = np.where(
+            has_value, (final_df["Sim Avg Inv (Qty)"] * unit_val_arr).round(0), np.nan
+        )
+        final_df["Inv Saving (Value)"] = np.where(
+            has_value, (final_df["Inv Saving (Qty)"] * unit_val_arr).round(0), np.nan
         )
 
         # Normalize blank Ordering Category to "Unassigned"
@@ -267,13 +349,57 @@ if uploaded_files:
             .replace("", "Unassigned")
         )
 
-        st.subheader("Final SKU Summary Table")
-        st.dataframe(final_df[ordered_cols], use_container_width=True, hide_index=True)
+        FINAL_COLS = [
+            "SKU Name",
+            "Average Demand",
+            "CoV",
+            "Unit Value",
+            "Value Contrib %",
+            "Lead Time",
+            "Review Period",
+            "MOQ if any",
+            "Suggested Review Period",
+            "Avg Order Size",
+            "Ordering Category",
+            "Service Level",
+            "Target Level",
+            "Hist Fill Rate %",
+            "Target Fill Rate %",
+            "Hist Avg Inv (Qty)",
+            "Sim Avg Inv (Qty)",
+            "Inv Saving (Qty)",
+            "Hist Avg Inv (Value)",
+            "Sim Avg Inv (Value)",
+            "Inv Saving (Value)",
+        ]
+
+        st.subheader("Final SKU Summary Table (Green = Saving, Red = Increase)")
+        styled_final = (
+            final_df[FINAL_COLS]
+            .style.map(style_savings, subset=["Inv Saving (Qty)", "Inv Saving (Value)"])
+            .format(
+                {
+                    "Hist Avg Inv (Value)": "{:,.0f}",
+                    "Sim Avg Inv (Value)": "{:,.0f}",
+                    "Inv Saving (Value)": "{:,.0f}",
+                    "Hist Avg Inv (Qty)": "{:,.0f}",
+                    "Sim Avg Inv (Qty)": "{:,.0f}",
+                    "Inv Saving (Qty)": "{:,.0f}",
+                },
+                na_rep="—",
+            )
+        )
+        st.dataframe(
+            styled_final,
+            use_container_width=True,
+            hide_index=True,
+            column_config={"SKU Name": st.column_config.TextColumn("SKU Name", pinned=True)},
+        )
 
         st.download_button(
-            label="📥 Download Full Table (.xlsx)",
-            data=to_excel_bytes(final_df[ordered_cols]),
-            file_name="SKU_Target_Levels_All.xlsx",
+            label="📥 Download Full Results Table (.xlsx)",
+            data=to_excel_bytes(final_df[FINAL_COLS], sheet_name="Full_Results"),
+            file_name="SKU_Target_Levels_Full.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
@@ -295,17 +421,73 @@ if uploaded_files:
 
         c_a, c_b, c_c, c_d = st.columns(4)
         c_a.metric("SKUs in Selection", len(filtered_df))
-        c_b.metric("Total Avg Daily Demand", f"{filtered_df['Average Demand'].sum():,.2f}")
-        c_c.metric("Total Avg Order Size", f"{filtered_df['Avg Order Size'].sum():,}")
-        c_d.metric("Total Target Level (Units)", f"{filtered_df['Target Level'].sum():,}")
+        c_b.metric("Total Avg Order Size", f"{filtered_df['Avg Order Size'].sum():,.0f}")
+        c_c.metric("Total Inv Saving (Qty)", f"{filtered_df['Inv Saving (Qty)'].sum():,.0f}")
+        if filtered_df["Inv Saving (Value)"].notna().any():
+            c_d.metric("Total Inv Saving (Value)", f"{filtered_df['Inv Saving (Value)'].sum():,.0f}")
+        else:
+            c_d.metric("Total Inv Saving (Value)", "Enter Unit Value")
 
-        st.dataframe(filtered_df[ordered_cols], use_container_width=True, hide_index=True)
+        styled_filtered = (
+            filtered_df[FINAL_COLS]
+            .style.map(style_savings, subset=["Inv Saving (Qty)", "Inv Saving (Value)"])
+            .format(
+                {
+                    "Hist Avg Inv (Value)": "{:,.0f}",
+                    "Sim Avg Inv (Value)": "{:,.0f}",
+                    "Inv Saving (Value)": "{:,.0f}",
+                    "Hist Avg Inv (Qty)": "{:,.0f}",
+                    "Sim Avg Inv (Qty)": "{:,.0f}",
+                    "Inv Saving (Qty)": "{:,.0f}",
+                },
+                na_rep="—",
+            )
+        )
+        st.dataframe(
+            styled_filtered,
+            use_container_width=True,
+            hide_index=True,
+            column_config={"SKU Name": st.column_config.TextColumn("SKU Name", pinned=True)},
+        )
 
         st.download_button(
             label="📥 Download Filtered Category Table (.xlsx)",
-            data=to_excel_bytes(filtered_df[ordered_cols], sheet_name="Filtered_SKUs"),
+            data=to_excel_bytes(filtered_df[FINAL_COLS], sheet_name="Filtered_SKUs"),
             file_name="SKU_Target_Levels_Filtered.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+
+        st.divider()
+
+        # ---------------------------------------------------------
+        # SECTION 3: Visual Dashboard (Multi-SKU Filter)
+        # ---------------------------------------------------------
+        st.header("3. Visual Impact Dashboard")
+
+        all_skus = final_df["SKU Name"].tolist()
+        selected_skus = st.multiselect(
+            "Choose one or more SKUs to compare visually:",
+            options=all_skus,
+            default=all_skus[: min(10, len(all_skus))],
+        )
+
+        dash_df = final_df[final_df["SKU Name"].isin(selected_skus)].set_index("SKU Name")
+
+        if not dash_df.empty:
+            d1, d2 = st.columns(2)
+            with d1:
+                st.subheader("Average Inventory: Historical vs. Simulated (Qty)")
+                st.bar_chart(dash_df[["Hist Avg Inv (Qty)", "Sim Avg Inv (Qty)"]])
+            with d2:
+                st.subheader("Fill Rate %: Historical vs. Target")
+                st.bar_chart(dash_df[["Hist Fill Rate %", "Target Fill Rate %"]])
+
+            if dash_df["Hist Avg Inv (Value)"].notna().any():
+                st.subheader("Average Inventory Value: Historical vs. Simulated")
+                st.bar_chart(dash_df[["Hist Avg Inv (Value)", "Sim Avg Inv (Value)"]].dropna())
+            else:
+                st.info("Enter a positive **Unit Value** for any SKU above to unlock the Inventory Value comparison chart.")
+        else:
+            st.info("Select at least one SKU to display the dashboard charts.")
 else:
     st.info("Upload one or more `.xlsx` or `.csv` files above to get started.")
