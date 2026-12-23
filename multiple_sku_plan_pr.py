@@ -383,6 +383,19 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
             else:
                 working_df = base_df.copy()
 
+            # Ensure column dtypes match st.data_editor column_config
+            working_df["Ordering Category"] = (
+                working_df["Ordering Category"]
+                .fillna("")
+                .astype(str)
+                .replace("nan", "")
+                .str.strip()
+            )
+            for col in ["Unit Value", "Value Contrib %", "Service Level"]:
+                working_df[col] = pd.to_numeric(working_df[col], errors="coerce").fillna(0.0).astype(float)
+            for col in ["Lead Time", "Review Period", "MOQ if any"]:
+                working_df[col] = pd.to_numeric(working_df[col], errors="coerce").fillna(0).astype(int)
+
             st.subheader("Edit Input Columns (First Column Frozen)")
             edited_df = st.data_editor(
                 working_df[TEMPLATE_COLS],
