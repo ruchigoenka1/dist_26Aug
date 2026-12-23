@@ -39,7 +39,6 @@ def extract_sku_metrics(df: pd.DataFrame, sku_name: str) -> tuple[dict, np.ndarr
         Closing_Balance=("Closing Balance", "last"),
     )
 
-    # Reindex to continuous calendar days so gaps count as 0 demand & carry closing balance
     full_idx = pd.date_range(daily["Date"].min(), daily["Date"].max(), freq="D")
     daily = daily.set_index("Date").reindex(full_idx)
     daily.index.name = "Date"
@@ -70,7 +69,7 @@ def extract_sku_metrics(df: pd.DataFrame, sku_name: str) -> tuple[dict, np.ndarr
         "Ordering Category": "",
         "Service Level": 95.0,
         "Hist Avg Inv (Qty)": round(hist_avg_inv_qty, 0),
-        "Hist Fill Rate %": 100.00,  # Considered 100% as requested
+        "Hist Fill Rate %": 100.00,
     }
     return row, in_stock_series, daily[["Demand", "Closing_Balance"]].copy()
 
@@ -84,10 +83,6 @@ def block_bootstrap_target_ss_fillrate(
     n_sims: int = 10000,
     seed: int = 42,
 ) -> tuple[int, float, float]:
-    """
-    Returns (Target Level S, Safety Stock, Simulated Volume Fill Rate %).
-    Uses fixed-seed Block Bootstrapping over (Lead Time + Review Period).
-    """
     if protection_days <= 0 or len(daily_demand) == 0:
         return 0, 0.0, 0.0
 
@@ -108,7 +103,6 @@ def block_bootstrap_target_ss_fillrate(
     if moq > 0:
         target = max(target, moq)
 
-    # Type-2 (Volume) Fill Rate from simulated protection-period demand
     if mean_demand > 0:
         expected_shortage = float(np.maximum(0.0, sim_totals - target).mean())
         sim_fill_rate = (1.0 - (expected_shortage / mean_demand)) * 100.0
@@ -118,7 +112,7 @@ def block_bootstrap_target_ss_fillrate(
     return int(np.ceil(target)), ss, round(np.clip(sim_fill_rate, 0.0, 100.0), 2)
 
 
-def style_plotly_fig(fig):
+def style_plotly_fig(fig, y_range=None):
     fig.update_layout(
         plot_bgcolor="#0E1117",
         paper_bgcolor="#0E1117",
@@ -135,7 +129,10 @@ def style_plotly_fig(fig):
         margin=dict(l=20, r=20, t=40, b=20),
     )
     fig.update_xaxes(showline=True, linewidth=1, linecolor="gray", gridcolor="#2b2b2b")
-    fig.update_yaxes(showline=True, linewidth=1, linecolor="gray", gridcolor="#2b2b2b", rangemode="tozero")
+    if y_range is not None:
+        fig.update_yaxes(showline=True, linewidth=1, linecolor="gray", gridcolor="#2b2b2b", range=y_range)
+    else:
+        fig.update_yaxes(showline=True, linewidth=1, linecolor="gray", gridcolor="#2b2b2b", rangemode="tozero")
     return fig
 
 
@@ -146,7 +143,6 @@ def run_periodic_simulation(
     target_level: int,
     moq: float = 0.0,
 ) -> pd.DataFrame:
-    """Simulates Periodic Review (R, S) day-by-day to plot Physical Inventory vs Historical."""
     sim_df = daily_df.copy().reset_index(drop=False)
     sim_demand = sim_df["Demand"].to_numpy(dtype=float)
     num_days = len(sim_demand)
@@ -160,7 +156,6 @@ def run_periodic_simulation(
     for day in range(num_days):
         demand_today = sim_demand[day]
 
-        # Receive shipments due today
         shipment_received = 0.0
         for order in pipeline_orders.copy():
             if order[0] == day:
@@ -168,7 +163,6 @@ def run_periodic_simulation(
                 pipeline_orders.remove(order)
         inventory += shipment_received
 
-        # Fulfill today's demand (lost sales if short)
         lost_today = 0.0
         if inventory >= demand_today:
             inventory -= demand_today
@@ -179,7 +173,6 @@ def run_periodic_simulation(
         pipeline_qty = sum(qty for _, qty in pipeline_orders)
         inv_position = inventory + pipeline_qty
 
-        # Periodic Review Trigger
         new_order = 0.0
         if review_period > 0 and day % review_period == 0:
             if inv_position < target_level:
@@ -249,31 +242,6 @@ TABLE_FORMATS = {
     "Inv Saving (Value)": "{:,.0f}",
 }
 
-
-# ---------------------------------------------------------
-# SECTION 1: Upload SKU Files, Edit/Re-upload Template & Results
-# ---------------------------------------------------------
-st.header("1. Upload SKU Files & Set Parameters")
-
-c1, c2 = st.columns([3, 1])
-with c1:
-    uploaded_files = st.file_uploader(
-        "Upload one or more raw SKU files (.xlsx or .csv) — file name = SKU Name",
-        type=["xlsx", "csv"],
-        accept_multiple_files=True,
-    )
-with c2:
-    block_size = st.number_input(
-        "Block Size (Days)",
-        min_value=1, max_value=30, value=7, step=1,
-        help="Contiguous block size for Block Bootstrapping (10,000 sims, seed=42).",
-    )
-
-if "participant_daily_map" not in st.session_state:
-    st.session_state["participant_daily_map"] = {}
-if "participant_daily_df_map" not in st.session_state:
-    st.session_state["participant_daily_df_map"] = {}
-
 EDITABLE_COLS = [
     "Unit Value",
     "Value Contrib %",
@@ -299,220 +267,246 @@ TEMPLATE_COLS = [
     "Hist Fill Rate %",
 ]
 
-if uploaded_files:
-    rows = []
-    skipped = []
-    daily_map = {}
-    daily_df_map = {}
+FINAL_COLS = [
+    "SKU Name",
+    "Average Demand",
+    "CoV",
+    "Unit Value",
+    "Value Contrib %",
+    "Lead Time",
+    "Review Period",
+    "MOQ if any",
+    "Suggested Review Period",
+    "Avg Order Size",
+    "Ordering Category",
+    "Service Level",
+    "Target Level",
+    "Hist Fill Rate %",
+    "Simulated Fill Rate %",
+    "Hist Avg Inv (Qty)",
+    "Sim Avg Inv (Qty)",
+    "Inv Saving (Qty)",
+    "Hist Avg Inv (Value)",
+    "Sim Avg Inv (Value)",
+    "Inv Saving (Value)",
+]
 
-    for f in uploaded_files:
-        sku_name = os.path.splitext(f.name)[0].strip()
-        try:
-            df_raw = read_uploaded_file(f)
-        except Exception as exc:
-            skipped.append(f"{f.name} (read error: {exc})")
-            continue
+if "participant_daily_map" not in st.session_state:
+    st.session_state["participant_daily_map"] = {}
+if "participant_daily_df_map" not in st.session_state:
+    st.session_state["participant_daily_df_map"] = {}
 
-        if REQUIRED_COLS.issubset(set(df_raw.columns)):
-            metrics, series, daily_full = extract_sku_metrics(df_raw, sku_name)
-            rows.append(metrics)
-            daily_map[sku_name] = series
-            daily_df_map[sku_name] = daily_full
-        else:
-            skipped.append(f"{f.name} (missing required columns)")
 
-    if skipped:
-        st.warning(f"Skipped files: {', '.join(skipped)}")
+# ---------------------------------------------------------
+# SECTION 1: Upload SKU Files, Edit/Re-upload Template & Results (Collapsible)
+# ---------------------------------------------------------
+final_df = None
 
-    if rows:
-        base_df = pd.DataFrame(rows)
-        st.session_state["participant_daily_map"] = daily_map
-        st.session_state["participant_daily_df_map"] = daily_df_map
-
-        st.download_button(
-            label="📥 Download Input Template (.xlsx) to Fill in Excel",
-            data=to_excel_bytes(base_df[TEMPLATE_COLS], sheet_name="SKU_Inputs", editable_cols=set(EDITABLE_COLS)),
-            file_name="SKU_Input_Template.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        uploaded_files = st.file_uploader(
+            "Upload one or more raw SKU files (.xlsx or .csv) — file name = SKU Name",
+            type=["xlsx", "csv"],
+            accept_multiple_files=True,
+        )
+    with c2:
+        block_size = st.number_input(
+            "Block Size (Days)",
+            min_value=1, max_value=30, value=7, step=1,
+            help="Contiguous block size for Block Bootstrapping (10,000 sims, seed=42).",
         )
 
-        input_mode = st.radio(
-            "Choose how to update input columns:",
-            ["Edit directly in table below", "Re-upload completed Excel template"],
-            horizontal=True,
-        )
+    if uploaded_files:
+        rows = []
+        skipped = []
+        daily_map = {}
+        daily_df_map = {}
 
-        if input_mode == "Re-upload completed Excel template":
-            filled_tpl = st.file_uploader(
-                "Upload completed `SKU_Input_Template.xlsx`",
-                type=["xlsx"],
-                key="filled_template",
+        for f in uploaded_files:
+            sku_name = os.path.splitext(f.name)[0].strip()
+            try:
+                df_raw = read_uploaded_file(f)
+            except Exception as exc:
+                skipped.append(f"{f.name} (read error: {exc})")
+                continue
+
+            if REQUIRED_COLS.issubset(set(df_raw.columns)):
+                metrics, series, daily_full = extract_sku_metrics(df_raw, sku_name)
+                rows.append(metrics)
+                daily_map[sku_name] = series
+                daily_df_map[sku_name] = daily_full
+            else:
+                skipped.append(f"{f.name} (missing required columns)")
+
+        if skipped:
+            st.warning(f"Skipped files: {', '.join(skipped)}")
+
+        if rows:
+            base_df = pd.DataFrame(rows)
+            st.session_state["participant_daily_map"] = daily_map
+            st.session_state["participant_daily_df_map"] = daily_df_map
+
+            st.download_button(
+                label="📥 Download Input Template (.xlsx) to Fill in Excel",
+                data=to_excel_bytes(base_df[TEMPLATE_COLS], sheet_name="SKU_Inputs", editable_cols=set(EDITABLE_COLS)),
+                file_name="SKU_Input_Template.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
-            if filled_tpl:
-                uploaded_inputs = pd.read_excel(filled_tpl, sheet_name=0)
-                merge_cols = ["SKU Name"] + [c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
-                working_df = base_df.drop(columns=[c for c in EDITABLE_COLS if c in uploaded_inputs.columns]).merge(
-                    uploaded_inputs[merge_cols], on="SKU Name", how="left"
+
+            input_mode = st.radio(
+                "Choose how to update input columns:",
+                ["Edit directly in table below", "Re-upload completed Excel template"],
+                horizontal=True,
+            )
+
+            if input_mode == "Re-upload completed Excel template":
+                filled_tpl = st.file_uploader(
+                    "Upload completed `SKU_Input_Template.xlsx`",
+                    type=["xlsx"],
+                    key="filled_template",
                 )
+                if filled_tpl:
+                    uploaded_inputs = pd.read_excel(filled_tpl, sheet_name=0)
+                    merge_cols = ["SKU Name"] + [c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
+                    working_df = base_df.drop(columns=[c for c in EDITABLE_COLS if c in uploaded_inputs.columns]).merge(
+                        uploaded_inputs[merge_cols], on="SKU Name", how="left"
+                    )
+                else:
+                    working_df = base_df.copy()
             else:
                 working_df = base_df.copy()
-        else:
-            working_df = base_df.copy()
 
-        st.subheader("Edit Input Columns (First Column Frozen)")
-        edited_df = st.data_editor(
-            working_df[TEMPLATE_COLS],
-            use_container_width=True,
-            hide_index=True,
-            disabled=["SKU Name", "Average Demand", "CoV", "Hist Avg Inv (Qty)", "Hist Fill Rate %"],
-            column_config={
-                "SKU Name": st.column_config.TextColumn("SKU Name", pinned=True),
-                "Average Demand": st.column_config.NumberColumn("Average Demand", format="%.2f"),
-                "CoV": st.column_config.NumberColumn("CoV", format="%.2f"),
-                "Unit Value": st.column_config.NumberColumn("Unit Value", min_value=0.0, format="%.2f"),
-                "Value Contrib %": st.column_config.NumberColumn(
-                    "Value Contrib (%)", min_value=0.0, max_value=100.0, format="%.2f%%"
-                ),
-                "Lead Time": st.column_config.NumberColumn("Lead Time (Days)", min_value=0, step=1),
-                "Review Period": st.column_config.NumberColumn("Review Period (Days)", min_value=0, step=1),
-                "MOQ if any": st.column_config.NumberColumn("MOQ if any", min_value=0, step=1),
-                "Ordering Category": st.column_config.TextColumn(
-                    "Ordering Category",
-                    help="Group SKUs ordered together. Leave blank for Unassigned.",
-                ),
-                "Service Level": st.column_config.NumberColumn(
-                    "Service Level (%)", min_value=50.0, max_value=99.9, step=0.5, format="%.1f%%"
-                ),
-                "Hist Fill Rate %": st.column_config.NumberColumn("Hist Fill Rate (%)", format="%.2f%%"),
-            },
-        )
+            st.subheader("Edit Input Columns (First Column Frozen)")
+            edited_df = st.data_editor(
+                working_df[TEMPLATE_COLS],
+                use_container_width=True,
+                hide_index=True,
+                disabled=["SKU Name", "Average Demand", "CoV", "Hist Avg Inv (Qty)", "Hist Fill Rate %"],
+                column_config={
+                    "SKU Name": st.column_config.TextColumn("SKU Name", pinned=True),
+                    "Average Demand": st.column_config.NumberColumn("Average Demand", format="%.2f"),
+                    "CoV": st.column_config.NumberColumn("CoV", format="%.2f"),
+                    "Unit Value": st.column_config.NumberColumn("Unit Value", min_value=0.0, format="%.2f"),
+                    "Value Contrib %": st.column_config.NumberColumn(
+                        "Value Contrib (%)", min_value=0.0, max_value=100.0, format="%.2f%%"
+                    ),
+                    "Lead Time": st.column_config.NumberColumn("Lead Time (Days)", min_value=0, step=1),
+                    "Review Period": st.column_config.NumberColumn("Review Period (Days)", min_value=0, step=1),
+                    "MOQ if any": st.column_config.NumberColumn("MOQ if any", min_value=0, step=1),
+                    "Ordering Category": st.column_config.TextColumn(
+                        "Ordering Category",
+                        help="Group SKUs ordered together. Leave blank for Unassigned.",
+                    ),
+                    "Service Level": st.column_config.NumberColumn(
+                        "Service Level (%)", min_value=50.0, max_value=99.9, step=0.5, format="%.1f%%"
+                    ),
+                    "Hist Fill Rate %": st.column_config.NumberColumn("Hist Fill Rate (%)", format="%.2f%%"),
+                },
+            )
 
-        # ---------------------------------------------------------
-        # Compute Derived Policy, Simulated Inventory, Fill Rate & Savings
-        # ---------------------------------------------------------
-        final_df = edited_df.copy()
-        target_levels = []
-        sim_avg_inv_qty_list = []
-        sim_fill_rates = []
+            # Compute Derived Policy, Simulated Inventory, Fill Rate & Savings
+            final_df = edited_df.copy()
+            target_levels = []
+            sim_avg_inv_qty_list = []
+            sim_fill_rates = []
 
-        for _, r in final_df.iterrows():
-            sku = r["SKU Name"]
-            add = float(pd.to_numeric(r["Average Demand"], errors="coerce") or 0.0)
-            lt = int(pd.to_numeric(r["Lead Time"], errors="coerce") or 0)
-            rp = int(pd.to_numeric(r["Review Period"], errors="coerce") or 0)
-            moq = float(pd.to_numeric(r["MOQ if any"], errors="coerce") or 0.0)
-            sl = float(pd.to_numeric(r["Service Level"], errors="coerce") or 95.0)
-            protection_days = lt + rp
+            for _, r in final_df.iterrows():
+                sku = r["SKU Name"]
+                add = float(pd.to_numeric(r["Average Demand"], errors="coerce") or 0.0)
+                lt = int(pd.to_numeric(r["Lead Time"], errors="coerce") or 0)
+                rp = int(pd.to_numeric(r["Review Period"], errors="coerce") or 0)
+                moq = float(pd.to_numeric(r["MOQ if any"], errors="coerce") or 0.0)
+                sl = float(pd.to_numeric(r["Service Level"], errors="coerce") or 95.0)
+                protection_days = lt + rp
 
-            avg_order_qty = max(moq, add * rp)
-            if protection_days > 0 and sku in daily_map:
-                tl, ss, sim_fr = block_bootstrap_target_ss_fillrate(
-                    daily_demand=daily_map[sku],
-                    protection_days=protection_days,
-                    service_level_pct=sl,
-                    moq=moq,
-                    block_size=int(block_size),
-                    n_sims=10000,
-                    seed=42,
-                )
-                sim_avg_inv = ss + 0.5 * avg_order_qty
-            else:
-                tl, sim_avg_inv, sim_fr = 0, 0.0, 0.0
+                avg_order_qty = max(moq, add * rp)
+                if protection_days > 0 and sku in daily_map:
+                    tl, ss, sim_fr = block_bootstrap_target_ss_fillrate(
+                        daily_demand=daily_map[sku],
+                        protection_days=protection_days,
+                        service_level_pct=sl,
+                        moq=moq,
+                        block_size=int(block_size),
+                        n_sims=10000,
+                        seed=42,
+                    )
+                    sim_avg_inv = ss + 0.5 * avg_order_qty
+                else:
+                    tl, sim_avg_inv, sim_fr = 0, 0.0, 0.0
 
-            target_levels.append(tl)
-            sim_avg_inv_qty_list.append(round(sim_avg_inv, 0))
-            sim_fill_rates.append(sim_fr)
+                target_levels.append(tl)
+                sim_avg_inv_qty_list.append(round(sim_avg_inv, 0))
+                sim_fill_rates.append(sim_fr)
 
-        avg_dem_arr = pd.to_numeric(final_df["Average Demand"], errors="coerce").fillna(0.0)
-        rp_arr = pd.to_numeric(final_df["Review Period"], errors="coerce").fillna(0.0)
-        moq_arr = pd.to_numeric(final_df["MOQ if any"], errors="coerce").fillna(0.0)
-        unit_val_arr = pd.to_numeric(final_df["Unit Value"], errors="coerce").fillna(0.0)
-        has_value = unit_val_arr > 0
+            avg_dem_arr = pd.to_numeric(final_df["Average Demand"], errors="coerce").fillna(0.0)
+            rp_arr = pd.to_numeric(final_df["Review Period"], errors="coerce").fillna(0.0)
+            moq_arr = pd.to_numeric(final_df["MOQ if any"], errors="coerce").fillna(0.0)
+            unit_val_arr = pd.to_numeric(final_df["Unit Value"], errors="coerce").fillna(0.0)
+            has_value = unit_val_arr > 0
 
-        final_df["Suggested Review Period"] = np.where(
-            (moq_arr > 0) & (avg_dem_arr > 0),
-            np.ceil(moq_arr / avg_dem_arr).astype(int),
-            rp_arr.astype(int),
-        )
-        final_df["Avg Order Size"] = np.ceil(np.maximum(moq_arr, avg_dem_arr * rp_arr)).astype(int)
-        final_df["Target Level"] = target_levels
-        final_df["Simulated Fill Rate %"] = sim_fill_rates
-        final_df["Sim Avg Inv (Qty)"] = sim_avg_inv_qty_list
+            final_df["Suggested Review Period"] = np.where(
+                (moq_arr > 0) & (avg_dem_arr > 0),
+                np.ceil(moq_arr / avg_dem_arr).astype(int),
+                rp_arr.astype(int),
+            )
+            final_df["Avg Order Size"] = np.ceil(np.maximum(moq_arr, avg_dem_arr * rp_arr)).astype(int)
+            final_df["Target Level"] = target_levels
+            final_df["Simulated Fill Rate %"] = sim_fill_rates
+            final_df["Sim Avg Inv (Qty)"] = sim_avg_inv_qty_list
 
-        final_df["Inv Saving (Qty)"] = (
-            pd.to_numeric(final_df["Hist Avg Inv (Qty)"], errors="coerce").fillna(0.0)
-            - final_df["Sim Avg Inv (Qty)"]
-        ).round(0)
+            final_df["Inv Saving (Qty)"] = (
+                pd.to_numeric(final_df["Hist Avg Inv (Qty)"], errors="coerce").fillna(0.0)
+                - final_df["Sim Avg Inv (Qty)"]
+            ).round(0)
 
-        final_df["Hist Avg Inv (Value)"] = np.where(
-            has_value, (final_df["Hist Avg Inv (Qty)"] * unit_val_arr).round(0), np.nan
-        )
-        final_df["Sim Avg Inv (Value)"] = np.where(
-            has_value, (final_df["Sim Avg Inv (Qty)"] * unit_val_arr).round(0), np.nan
-        )
-        final_df["Inv Saving (Value)"] = np.where(
-            has_value, (final_df["Inv Saving (Qty)"] * unit_val_arr).round(0), np.nan
-        )
+            final_df["Hist Avg Inv (Value)"] = np.where(
+                has_value, (final_df["Hist Avg Inv (Qty)"] * unit_val_arr).round(0), np.nan
+            )
+            final_df["Sim Avg Inv (Value)"] = np.where(
+                has_value, (final_df["Sim Avg Inv (Qty)"] * unit_val_arr).round(0), np.nan
+            )
+            final_df["Inv Saving (Value)"] = np.where(
+                has_value, (final_df["Inv Saving (Qty)"] * unit_val_arr).round(0), np.nan
+            )
 
-        final_df["Ordering Category"] = (
-            final_df["Ordering Category"]
-            .fillna("")
-            .astype(str)
-            .str.strip()
-            .replace("", "Unassigned")
-        )
+            final_df["Ordering Category"] = (
+                final_df["Ordering Category"]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .replace("", "Unassigned")
+            )
 
-        FINAL_COLS = [
-            "SKU Name",
-            "Average Demand",
-            "CoV",
-            "Unit Value",
-            "Value Contrib %",
-            "Lead Time",
-            "Review Period",
-            "MOQ if any",
-            "Suggested Review Period",
-            "Avg Order Size",
-            "Ordering Category",
-            "Service Level",
-            "Target Level",
-            "Hist Fill Rate %",
-            "Simulated Fill Rate %",
-            "Hist Avg Inv (Qty)",
-            "Sim Avg Inv (Qty)",
-            "Inv Saving (Qty)",
-            "Hist Avg Inv (Value)",
-            "Sim Avg Inv (Value)",
-            "Inv Saving (Value)",
-        ]
+            st.subheader("Final SKU Summary Table (Green = Saving, Red = Increase)")
+            styled_final = (
+                final_df[FINAL_COLS]
+                .style.map(style_savings, subset=["Inv Saving (Qty)", "Inv Saving (Value)"])
+                .format(TABLE_FORMATS, na_rep="—")
+            )
+            st.dataframe(
+                styled_final,
+                use_container_width=True,
+                hide_index=True,
+                column_config={"SKU Name": st.column_config.TextColumn("SKU Name", pinned=True)},
+            )
 
-        st.subheader("Final SKU Summary Table (Green = Saving, Red = Increase)")
-        styled_final = (
-            final_df[FINAL_COLS]
-            .style.map(style_savings, subset=["Inv Saving (Qty)", "Inv Saving (Value)"])
-            .format(TABLE_FORMATS, na_rep="—")
-        )
-        st.dataframe(
-            styled_final,
-            use_container_width=True,
-            hide_index=True,
-            column_config={"SKU Name": st.column_config.TextColumn("SKU Name", pinned=True)},
-        )
+            st.download_button(
+                label="📥 Download Full Results Table (.xlsx)",
+                data=to_excel_bytes(final_df[FINAL_COLS], sheet_name="Full_Results"),
+                file_name="SKU_Target_Levels_Full.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+    else:
+        st.info("Upload one or more `.xlsx` or `.csv` files above to get started.")
 
-        st.download_button(
-            label="📥 Download Full Results Table (.xlsx)",
-            data=to_excel_bytes(final_df[FINAL_COLS], sheet_name="Full_Results"),
-            file_name="SKU_Target_Levels_Full.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
 
-        st.divider()
-
-        # ---------------------------------------------------------
-        # SECTION 2: Filter by Ordering Together Category
-        # ---------------------------------------------------------
-        st.header("2. Filter SKUs by Ordering Category")
-
+# ---------------------------------------------------------
+# SECTIONS 2, 3, 4 (All Collapsible)
+# ---------------------------------------------------------
+if final_df is not None and not final_df.empty:
+    # SECTION 2: Filter by Ordering Category
+    with st.expander("2. Filter SKUs by Ordering Category", expanded=True):
         categories = sorted(final_df["Ordering Category"].unique().tolist())
         selected_cats = st.multiselect(
             "Select Ordering Category (blank entries are shown as 'Unassigned'):",
@@ -550,13 +544,8 @@ if uploaded_files:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
-        st.divider()
-
-        # ---------------------------------------------------------
-        # SECTION 3: Number Dashboard + Two-Row Visual Comparison
-        # ---------------------------------------------------------
-        st.header("3. Visual Impact Dashboard")
-
+    # SECTION 3: Visual Impact Dashboard (Two Separate Rows + Zoomed Difference)
+    with st.expander("3. Visual Impact Dashboard", expanded=True):
         all_skus = final_df["SKU Name"].tolist()
         selected_skus = st.multiselect(
             "Choose one or more SKUs to compare:",
@@ -564,7 +553,7 @@ if uploaded_files:
             default=all_skus[: min(10, len(all_skus))],
         )
 
-        dash_df = final_df[final_df["SKU Name"].isin(selected_skus)].set_index("SKU Name")
+        dash_df = final_df[final_df["SKU Name"].isin(selected_skus)].reset_index(drop=True)
 
         if not dash_df.empty:
             st.subheader("Portfolio Snapshot (Selected SKUs)")
@@ -601,51 +590,116 @@ if uploaded_files:
                     delta_color="normal",
                 )
 
-            # Row 1: Average Inventory (Qty)
+            # Row 1: Average Inventory Qty (Historical vs. Simulated)
             st.subheader("Average Inventory: Historical vs. Simulated (Qty)")
-            st.bar_chart(
-                dash_df[["Hist Avg Inv (Qty)", "Sim Avg Inv (Qty)"]],
-                stack=False,
-                use_container_width=True,
-            )
+            fig_inv = go.Figure()
+            fig_inv.add_trace(go.Bar(
+                x=dash_df["SKU Name"],
+                y=dash_df["Hist Avg Inv (Qty)"],
+                name="Hist Avg Inv (Qty)",
+                marker_color="#7CC4FA",
+            ))
+            fig_inv.add_trace(go.Bar(
+                x=dash_df["SKU Name"],
+                y=dash_df["Sim Avg Inv (Qty)"],
+                name="Sim Avg Inv (Qty)",
+                marker_color="#0068C9",
+            ))
+            fig_inv.update_layout(barmode="group", yaxis_title="Units")
+            st.plotly_chart(style_plotly_fig(fig_inv), use_container_width=True)
 
-            # Row 2: Fill Rate % Bar + Line Graph
-            st.subheader("Fill Rate %: Historical (100%) vs. Simulated")
-            fr_bar, fr_line = st.columns(2)
-            with fr_bar:
-                st.caption("Bar Comparison")
-                st.bar_chart(
-                    dash_df[["Hist Fill Rate %", "Simulated Fill Rate %"]],
-                    stack=False,
-                    use_container_width=True,
-                )
-            with fr_line:
-                st.caption("Line Trend Across Selected SKUs")
-                st.line_chart(
-                    dash_df[["Hist Fill Rate %", "Simulated Fill Rate %"]],
-                    use_container_width=True,
-                )
+            # Zoomed Y-axis range for Fill Rate so small differences stand out clearly
+            min_fr = float(min(dash_df["Simulated Fill Rate %"].min(), dash_df["Hist Fill Rate %"].min()))
+            zoom_floor = max(0.0, min_fr - 2.0) if min_fr < 100.0 else 95.0
+            fr_y_range = [zoom_floor, 100.5]
 
-            # Optional Row 3: Inventory Value
+            # Row 2: Fill Rate % Bar Comparison (Full Width, Zoomed Axis)
+            st.subheader("Fill Rate %: Historical (100%) vs. Simulated — Bar Comparison")
+            fig_fr_bar = go.Figure()
+            fig_fr_bar.add_trace(go.Bar(
+                x=dash_df["SKU Name"],
+                y=dash_df["Hist Fill Rate %"],
+                name="Hist Fill Rate %",
+                marker_color="#7CC4FA",
+                text=[f"{v:.2f}%" for v in dash_df["Hist Fill Rate %"]],
+                textposition="outside",
+            ))
+            fig_fr_bar.add_trace(go.Bar(
+                x=dash_df["SKU Name"],
+                y=dash_df["Simulated Fill Rate %"],
+                name="Simulated Fill Rate %",
+                marker_color="#0068C9",
+                text=[f"{v:.2f}%" for v in dash_df["Simulated Fill Rate %"]],
+                textposition="outside",
+            ))
+            fig_fr_bar.update_layout(barmode="group", yaxis_title="Fill Rate (%)")
+            st.plotly_chart(style_plotly_fig(fig_fr_bar, y_range=fr_y_range), use_container_width=True)
+
+            # Row 3: Fill Rate % Line Trend (Full Width, Zoomed Axis + Gap Annotation)
+            st.subheader("Fill Rate %: Historical vs. Simulated — Line Trend")
+            fig_fr_line = go.Figure()
+            fig_fr_line.add_trace(go.Scatter(
+                x=dash_df["SKU Name"],
+                y=dash_df["Hist Fill Rate %"],
+                mode="lines+markers",
+                name="Hist Fill Rate %",
+                line=dict(color="#7CC4FA", width=2, dash="dash"),
+                marker=dict(size=8),
+            ))
+            fig_fr_line.add_trace(go.Scatter(
+                x=dash_df["SKU Name"],
+                y=dash_df["Simulated Fill Rate %"],
+                mode="lines+markers+text",
+                name="Simulated Fill Rate %",
+                line=dict(color="#00CC96", width=2.5),
+                marker=dict(size=9),
+                text=[f"{v:.2f}%" for v in dash_df["Simulated Fill Rate %"]],
+                textposition="bottom center",
+            ))
+            fig_fr_line.update_layout(yaxis_title="Fill Rate (%)")
+            st.plotly_chart(style_plotly_fig(fig_fr_line, y_range=fr_y_range), use_container_width=True)
+
+            # Fill Rate Difference (Simulated - Historical)
+            st.subheader("Fill Rate Difference (Simulated − Historical % pts)")
+            fr_diff = (dash_df["Simulated Fill Rate %"] - dash_df["Hist Fill Rate %"]).round(2)
+            fig_fr_diff = go.Figure()
+            fig_fr_diff.add_trace(go.Bar(
+                x=dash_df["SKU Name"],
+                y=fr_diff,
+                name="Difference (% pts)",
+                marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in fr_diff],
+                text=[f"{v:+.2f}%" for v in fr_diff],
+                textposition="outside",
+            ))
+            fig_fr_diff.update_layout(yaxis_title="Difference (% pts)")
+            st.plotly_chart(style_plotly_fig(fig_fr_diff), use_container_width=True)
+
+            # Optional: Inventory Value Comparison
             if dash_df["Hist Avg Inv (Value)"].notna().any():
                 st.subheader("Average Inventory Value: Historical vs. Simulated")
-                st.bar_chart(
-                    dash_df[["Hist Avg Inv (Value)", "Sim Avg Inv (Value)"]].dropna(),
-                    stack=False,
-                    use_container_width=True,
-                )
+                val_df = dash_df.dropna(subset=["Hist Avg Inv (Value)"])
+                fig_val = go.Figure()
+                fig_val.add_trace(go.Bar(
+                    x=val_df["SKU Name"],
+                    y=val_df["Hist Avg Inv (Value)"],
+                    name="Hist Avg Inv (Value)",
+                    marker_color="#7CC4FA",
+                ))
+                fig_val.add_trace(go.Bar(
+                    x=val_df["SKU Name"],
+                    y=val_df["Sim Avg Inv (Value)"],
+                    name="Sim Avg Inv (Value)",
+                    marker_color="#0068C9",
+                ))
+                fig_val.update_layout(barmode="group", yaxis_title="Value")
+                st.plotly_chart(style_plotly_fig(fig_val), use_container_width=True)
             else:
                 st.info("Enter a positive **Unit Value** for any SKU above to unlock the Inventory Value comparison chart.")
         else:
             st.info("Select at least one SKU to display the dashboard.")
 
-        st.divider()
-
-        # ---------------------------------------------------------
-        # SECTION 4: Physical Inventory vs Historical (Single SKU)
-        # ---------------------------------------------------------
-        st.header("4. Physical Inventory vs Historical")
-
+    # SECTION 4: Physical Inventory vs Historical (Single SKU)
+    with st.expander("4. Physical Inventory vs Historical", expanded=True):
         sim_sku_options = final_df["SKU Name"].tolist()
         if sim_sku_options:
             selected_sim_sku = st.selectbox(
@@ -731,5 +785,3 @@ if uploaded_files:
                     f"Enter a positive **Lead Time** and **Review Period** for **{selected_sim_sku}** "
                     "in Section 1 to generate the day-by-day simulation chart."
                 )
-else:
-    st.info("Upload one or more `.xlsx` or `.csv` files above to get started.")
