@@ -352,6 +352,7 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
                 data=to_excel_bytes(base_df[TEMPLATE_COLS], sheet_name="SKU_Inputs", editable_cols=set(EDITABLE_COLS)),
                 file_name="SKU_Input_Template.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download_blank_template",
             )
 
             input_mode = st.radio(
@@ -422,6 +423,18 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
                     ),
                     "Hist Fill Rate %": st.column_config.NumberColumn("Hist Fill Rate (%)", format="%.2f%%"),
                 },
+            )
+
+            st.download_button(
+                label="📥 Download Edited Input Table (.xlsx)",
+                data=to_excel_bytes(
+                    edited_df[TEMPLATE_COLS],
+                    sheet_name="SKU_Inputs",
+                    editable_cols=set(EDITABLE_COLS),
+                ),
+                file_name="SKU_Input_Table_Edited.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download_edited_input_table",
             )
 
             # Compute Derived Policy, Simulated Inventory, Fill Rate & Savings
@@ -515,6 +528,7 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
                 data=to_excel_bytes(final_df[FINAL_COLS], sheet_name="Full_Results"),
                 file_name="SKU_Target_Levels_Full.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download_full_results",
             )
     else:
         st.info("Upload one or more `.xlsx` or `.csv` files above to get started.")
@@ -561,6 +575,7 @@ if final_df is not None and not final_df.empty:
             data=to_excel_bytes(filtered_df[FINAL_COLS], sheet_name="Filtered_SKUs"),
             file_name="SKU_Target_Levels_Filtered.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="download_filtered_results",
         )
 
         # Show Average Inventory Value chart ONLY if all SKUs in selection have a positive Unit Value
@@ -786,37 +801,40 @@ if final_df is not None and not final_df.empty:
             fig_fr_line.update_layout(yaxis_title="Fill Rate (%)")
             st.plotly_chart(style_plotly_fig(fig_fr_line, y_range=fr_y_range), use_container_width=True, key="sec3_fr_line_chart")
 
-            # Optional Row 3: Inventory Value Comparison (2 Bars + Saving % Line on Right Axis)
-            if dash_df["Hist Avg Inv (Value)"].notna().any():
-                st.subheader("Average Inventory Value: Historical vs. Simulated")
-                val_df = dash_df.dropna(subset=["Hist Avg Inv (Value)"])
+            # Row 3: Average Inventory Value (2 Bars + Saving % Line on Right Axis)
+            all_have_value_sec3 = (
+                not dash_df.empty
+                and (pd.to_numeric(dash_df["Unit Value"], errors="coerce").fillna(0.0) > 0).all()
+            )
+            if all_have_value_sec3:
+                st.subheader("Average Inventory Value: Historical vs. Simulated (Selected SKUs)")
                 val_saving_pct = np.where(
-                    val_df["Hist Avg Inv (Value)"] > 0,
-                    (val_df["Inv Saving (Value)"] / val_df["Hist Avg Inv (Value)"] * 100.0).round(1),
+                    dash_df["Hist Avg Inv (Value)"] > 0,
+                    (dash_df["Inv Saving (Value)"] / dash_df["Hist Avg Inv (Value)"] * 100.0).round(1),
                     0.0,
                 )
 
                 fig_val = go.Figure()
                 fig_val.add_trace(go.Bar(
-                    x=val_df["SKU Name"],
-                    y=val_df["Hist Avg Inv (Value)"],
+                    x=dash_df["SKU Name"],
+                    y=dash_df["Hist Avg Inv (Value)"],
                     name="Hist Avg Inv (Value)",
                     marker_color="#7CC4FA",
-                    text=[f"{v:,.0f}" for v in val_df["Hist Avg Inv (Value)"]],
+                    text=[f"{v:,.0f}" for v in dash_df["Hist Avg Inv (Value)"]],
                     textposition="outside",
                     yaxis="y1",
                 ))
                 fig_val.add_trace(go.Bar(
-                    x=val_df["SKU Name"],
-                    y=val_df["Sim Avg Inv (Value)"],
+                    x=dash_df["SKU Name"],
+                    y=dash_df["Sim Avg Inv (Value)"],
                     name="Sim Avg Inv (Value)",
                     marker_color="#0068C9",
-                    text=[f"{v:,.0f}" for v in val_df["Sim Avg Inv (Value)"]],
+                    text=[f"{v:,.0f}" for v in dash_df["Sim Avg Inv (Value)"]],
                     textposition="outside",
                     yaxis="y1",
                 ))
                 fig_val.add_trace(go.Scatter(
-                    x=val_df["SKU Name"],
+                    x=dash_df["SKU Name"],
                     y=val_saving_pct,
                     name="Saving % (Hist − Sim)",
                     mode="lines+markers+text",
@@ -859,7 +877,7 @@ if final_df is not None and not final_df.empty:
                 )
                 st.plotly_chart(fig_val, use_container_width=True, key="sec3_inv_val_chart")
             else:
-                st.info("Enter a positive **Unit Value** for any SKU above to unlock the Inventory Value comparison chart.")
+                st.info("Enter a positive **Unit Value** for **all selected SKUs** above to unlock the Average Inventory Value comparison chart.")
         else:
             st.info("Select at least one SKU to display the dashboard.")
 
