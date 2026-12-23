@@ -2,6 +2,7 @@ import io
 import os
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 from openpyxl.styles import Alignment, Font, PatternFill
 
@@ -9,7 +10,7 @@ st.set_page_config(page_title="Participant SKU Ordering & Inventory Dashboard", 
 st.title("SKU Demand Summary, Ordering Planner & Impact Dashboard")
 st.caption(
     "Upload one file per SKU (Excel or CSV) — SKU Name is picked from the file name. "
-    "Edit parameters inline or download/re-upload the Excel template to compare Historical vs. Simulated inventory, savings, and fill rates."
+    "Edit parameters inline or download/re-upload the Excel template to compare Historical vs. Simulated inventory, savings, fill rates, and day-by-day behaviour."
 )
 
 REQUIRED_COLS = {"Date", "Opening Balance", "Demand/Sales", "Receiving", "Closing Balance"}
@@ -25,7 +26,7 @@ def read_uploaded_file(uploaded_file) -> pd.DataFrame:
     return pd.read_excel(uploaded_file, sheet_name=0)
 
 
-def extract_sku_metrics(df: pd.DataFrame, sku_name: str) -> tuple[dict, np.ndarray]:
+def extract_sku_metrics(df: pd.DataFrame, sku_name: str) -> tuple[dict, np.ndarray, pd.DataFrame]:
     df = df.copy()
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
     df = df.dropna(subset=["Date"]).sort_values("Date")
@@ -71,7 +72,7 @@ def extract_sku_metrics(df: pd.DataFrame, sku_name: str) -> tuple[dict, np.ndarr
         "Hist Avg Inv (Qty)": round(hist_avg_inv_qty, 0),
         "Hist Fill Rate %": 100.00,  # Considered 100% as requested
     }
-    return row, in_stock_series
+    return row, in_stock_series, daily[["Demand", "Closing_Balance"]].copy()
 
 
 def block_bootstrap_target_ss_fillrate(
@@ -115,6 +116,87 @@ def block_bootstrap_target_ss_fillrate(
         sim_fill_rate = 100.0
 
     return int(np.ceil(target)), ss, round(np.clip(sim_fill_rate, 0.0, 100.0), 2)
+
+
+def style_plotly_fig(fig):
+    fig.update_layout(
+        plot_bgcolor="#0E1117",
+        paper_bgcolor="#0E1117",
+        font=dict(color="white"),
+        title_font=dict(color="white"),
+        legend=dict(
+            font=dict(color="white"),
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1,
+        ),
+        margin=dict(l=20, r=20, t=40, b=20),
+    )
+    fig.update_xaxes(showline=True, linewidth=1, linecolor="gray", gridcolor="#2b2b2b")
+    fig.update_yaxes(showline=True, linewidth=1, linecolor="gray", gridcolor="#2b2b2b", rangemode="tozero")
+    return fig
+
+
+def run_periodic_simulation(
+    daily_df: pd.DataFrame,
+    lead_time: int,
+    review_period: int,
+    target_level: int,
+    moq: float = 0.0,
+) -> pd.DataFrame:
+    """Simulates Periodic Review (R, S) day-by-day to plot Physical Inventory vs Historical."""
+    sim_df = daily_df.copy().reset_index(drop=False)
+    sim_demand = sim_df["Demand"].to_numpy(dtype=float)
+    num_days = len(sim_demand)
+
+    inventory = float(target_level) if target_level > 0 else 0.0
+    pipeline_orders = []
+    phys_balances = []
+    daily_lost_sales = []
+    new_orders = []
+
+    for day in range(num_days):
+        demand_today = sim_demand[day]
+
+        # Receive shipments due today
+        shipment_received = 0.0
+        for order in pipeline_orders.copy():
+            if order[0] == day:
+                shipment_received += order[1]
+                pipeline_orders.remove(order)
+        inventory += shipment_received
+
+        # Fulfill today's demand (lost sales if short)
+        lost_today = 0.0
+        if inventory >= demand_today:
+            inventory -= demand_today
+        else:
+            lost_today = demand_today - inventory
+            inventory = 0.0
+
+        pipeline_qty = sum(qty for _, qty in pipeline_orders)
+        inv_position = inventory + pipeline_qty
+
+        # Periodic Review Trigger
+        new_order = 0.0
+        if review_period > 0 and day % review_period == 0:
+            if inv_position < target_level:
+                order_qty = target_level - inv_position
+                if moq > 0 and order_qty < moq:
+                    order_qty = moq
+                new_order = order_qty
+                pipeline_orders.append((day + lead_time, new_order))
+
+        phys_balances.append(inventory)
+        daily_lost_sales.append(lost_today)
+        new_orders.append(new_order)
+
+    sim_df["Physical Inventory"] = phys_balances
+    sim_df["Daily Lost Sales"] = daily_lost_sales
+    sim_df["New Order"] = new_orders
+    return sim_df
 
 
 def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "SKU_Data", editable_cols: set | None = None) -> bytes:
@@ -189,6 +271,8 @@ with c2:
 
 if "participant_daily_map" not in st.session_state:
     st.session_state["participant_daily_map"] = {}
+if "participant_daily_df_map" not in st.session_state:
+    st.session_state["participant_daily_df_map"] = {}
 
 EDITABLE_COLS = [
     "Unit Value",
@@ -219,6 +303,7 @@ if uploaded_files:
     rows = []
     skipped = []
     daily_map = {}
+    daily_df_map = {}
 
     for f in uploaded_files:
         sku_name = os.path.splitext(f.name)[0].strip()
@@ -229,9 +314,10 @@ if uploaded_files:
             continue
 
         if REQUIRED_COLS.issubset(set(df_raw.columns)):
-            metrics, series = extract_sku_metrics(df_raw, sku_name)
+            metrics, series, daily_full = extract_sku_metrics(df_raw, sku_name)
             rows.append(metrics)
             daily_map[sku_name] = series
+            daily_df_map[sku_name] = daily_full
         else:
             skipped.append(f"{f.name} (missing required columns)")
 
@@ -241,6 +327,7 @@ if uploaded_files:
     if rows:
         base_df = pd.DataFrame(rows)
         st.session_state["participant_daily_map"] = daily_map
+        st.session_state["participant_daily_df_map"] = daily_df_map
 
         st.download_button(
             label="📥 Download Input Template (.xlsx) to Fill in Excel",
@@ -480,22 +567,41 @@ if uploaded_files:
         dash_df = final_df[final_df["SKU Name"].isin(selected_skus)].set_index("SKU Name")
 
         if not dash_df.empty:
-            # --- KPI Number Dashboard ---
             st.subheader("Portfolio Snapshot (Selected SKUs)")
+            total_hist_qty = dash_df["Hist Avg Inv (Qty)"].sum()
+            total_sim_qty = dash_df["Sim Avg Inv (Qty)"].sum()
+            total_save_qty = dash_df["Inv Saving (Qty)"].sum()
+            save_qty_pct = (total_save_qty / total_hist_qty * 100.0) if total_hist_qty > 0 else 0.0
+
             k1, k2, k3, k4, k5 = st.columns(5)
             k1.metric("SKUs Selected", f"{len(dash_df)}")
-            k2.metric("Hist Avg Inv (Qty)", f"{dash_df['Hist Avg Inv (Qty)'].sum():,.0f}")
-            k3.metric("Sim Avg Inv (Qty)", f"{dash_df['Sim Avg Inv (Qty)'].sum():,.0f}")
-            k4.metric("Inv Saving (Qty)", f"{dash_df['Inv Saving (Qty)'].sum():,.0f}")
+            k2.metric("Hist Avg Inv (Qty)", f"{total_hist_qty:,.0f}")
+            k3.metric("Sim Avg Inv (Qty)", f"{total_sim_qty:,.0f}")
+            k4.metric(
+                "Inv Saving (Qty)",
+                f"{total_save_qty:,.0f}",
+                delta=f"{save_qty_pct:.2f}% saved",
+                delta_color="normal",
+            )
             k5.metric("Avg Simulated Fill Rate", f"{dash_df['Simulated Fill Rate %'].mean():.2f}%")
 
             if dash_df["Hist Avg Inv (Value)"].notna().any():
-                v1, v2, v3 = st.columns(3)
-                v1.metric("Hist Avg Inv (Value)", f"{dash_df['Hist Avg Inv (Value)'].sum():,.0f}")
-                v2.metric("Sim Avg Inv (Value)", f"{dash_df['Sim Avg Inv (Value)'].sum():,.0f}")
-                v3.metric("Inv Saving (Value)", f"{dash_df['Inv Saving (Value)'].sum():,.0f}")
+                total_hist_val = dash_df["Hist Avg Inv (Value)"].sum()
+                total_sim_val = dash_df["Sim Avg Inv (Value)"].sum()
+                total_save_val = dash_df["Inv Saving (Value)"].sum()
+                save_val_pct = (total_save_val / total_hist_val * 100.0) if total_hist_val > 0 else 0.0
 
-            # --- Row 1: Average Inventory (Qty) ---
+                v1, v2, v3 = st.columns(3)
+                v1.metric("Hist Avg Inv (Value)", f"{total_hist_val:,.0f}")
+                v2.metric("Sim Avg Inv (Value)", f"{total_sim_val:,.0f}")
+                v3.metric(
+                    "Inv Saving (Value)",
+                    f"{total_save_val:,.0f}",
+                    delta=f"{save_val_pct:.2f}% saved",
+                    delta_color="normal",
+                )
+
+            # Row 1: Average Inventory (Qty)
             st.subheader("Average Inventory: Historical vs. Simulated (Qty)")
             st.bar_chart(
                 dash_df[["Hist Avg Inv (Qty)", "Sim Avg Inv (Qty)"]],
@@ -503,15 +609,24 @@ if uploaded_files:
                 use_container_width=True,
             )
 
-            # --- Row 2: Fill Rate % (Historical vs. Simulated) ---
+            # Row 2: Fill Rate % Bar + Line Graph
             st.subheader("Fill Rate %: Historical (100%) vs. Simulated")
-            st.bar_chart(
-                dash_df[["Hist Fill Rate %", "Simulated Fill Rate %"]],
-                stack=False,
-                use_container_width=True,
-            )
+            fr_bar, fr_line = st.columns(2)
+            with fr_bar:
+                st.caption("Bar Comparison")
+                st.bar_chart(
+                    dash_df[["Hist Fill Rate %", "Simulated Fill Rate %"]],
+                    stack=False,
+                    use_container_width=True,
+                )
+            with fr_line:
+                st.caption("Line Trend Across Selected SKUs")
+                st.line_chart(
+                    dash_df[["Hist Fill Rate %", "Simulated Fill Rate %"]],
+                    use_container_width=True,
+                )
 
-            # --- Optional Row 3: Inventory Value ---
+            # Optional Row 3: Inventory Value
             if dash_df["Hist Avg Inv (Value)"].notna().any():
                 st.subheader("Average Inventory Value: Historical vs. Simulated")
                 st.bar_chart(
@@ -523,5 +638,98 @@ if uploaded_files:
                 st.info("Enter a positive **Unit Value** for any SKU above to unlock the Inventory Value comparison chart.")
         else:
             st.info("Select at least one SKU to display the dashboard.")
+
+        st.divider()
+
+        # ---------------------------------------------------------
+        # SECTION 4: Physical Inventory vs Historical (Single SKU)
+        # ---------------------------------------------------------
+        st.header("4. Physical Inventory vs Historical")
+
+        sim_sku_options = final_df["SKU Name"].tolist()
+        if sim_sku_options:
+            selected_sim_sku = st.selectbox(
+                "Select an SKU to view day-by-day Physical Inventory vs. Historical simulation:",
+                options=sim_sku_options,
+                key="sec4_selected_sku",
+            )
+
+            sku_row = final_df[final_df["SKU Name"] == selected_sim_sku].iloc[0]
+            sku_lt = int(pd.to_numeric(sku_row["Lead Time"], errors="coerce") or 0)
+            sku_rp = int(pd.to_numeric(sku_row["Review Period"], errors="coerce") or 0)
+            sku_tl = int(pd.to_numeric(sku_row["Target Level"], errors="coerce") or 0)
+            sku_moq = float(pd.to_numeric(sku_row["MOQ if any"], errors="coerce") or 0.0)
+
+            daily_df_map = st.session_state.get("participant_daily_df_map", {})
+            if selected_sim_sku in daily_df_map and sku_rp > 0 and sku_tl > 0:
+                sim_plot_df = run_periodic_simulation(
+                    daily_df=daily_df_map[selected_sim_sku],
+                    lead_time=sku_lt,
+                    review_period=sku_rp,
+                    target_level=sku_tl,
+                    moq=sku_moq,
+                )
+
+                fig_phys = go.Figure()
+                fig_phys.add_trace(
+                    go.Scatter(
+                        x=sim_plot_df["Date"],
+                        y=sim_plot_df["Closing_Balance"],
+                        mode="lines",
+                        name="Historical Balance",
+                        line=dict(color="gray", width=2, dash="dash"),
+                    )
+                )
+                fig_phys.add_trace(
+                    go.Scatter(
+                        x=sim_plot_df["Date"],
+                        y=sim_plot_df["Physical Inventory"],
+                        mode="lines",
+                        name="Simulated Physical Inventory",
+                        line=dict(color="skyblue", width=2),
+                    )
+                )
+
+                reorders = sim_plot_df[sim_plot_df["New Order"] > 0]
+                fig_phys.add_trace(
+                    go.Scatter(
+                        x=reorders["Date"],
+                        y=reorders["Physical Inventory"],
+                        mode="markers",
+                        name="Reorder Trigger",
+                        marker=dict(color="green", symbol="triangle-up", size=10),
+                    )
+                )
+
+                actual_stockouts = sim_plot_df[sim_plot_df["Daily Lost Sales"] > 0]
+                fig_phys.add_trace(
+                    go.Scatter(
+                        x=actual_stockouts["Date"],
+                        y=actual_stockouts["Physical Inventory"],
+                        mode="markers",
+                        name="Lost Sale (Stockout)",
+                        marker=dict(color="red", symbol="triangle-up", size=10),
+                    )
+                )
+
+                fig_phys.add_hline(
+                    y=sku_tl,
+                    line_dash="dash",
+                    line_color="gray",
+                    annotation_text="Target Level (S)",
+                    annotation_font_color="white",
+                )
+
+                fig_phys = style_plotly_fig(fig_phys)
+                st.plotly_chart(fig_phys, use_container_width=True)
+                st.caption(
+                    f"**SKU:** {selected_sim_sku} | **Lead Time:** {sku_lt}d | **Review Period:** {sku_rp}d | "
+                    f"**Target Level (S):** {sku_tl:,} | **MOQ:** {sku_moq:,.0f}"
+                )
+            else:
+                st.info(
+                    f"Enter a positive **Lead Time** and **Review Period** for **{selected_sim_sku}** "
+                    "in Section 1 to generate the day-by-day simulation chart."
+                )
 else:
     st.info("Upload one or more `.xlsx` or `.csv` files above to get started.")
