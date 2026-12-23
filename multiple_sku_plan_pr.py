@@ -9,7 +9,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 st.set_page_config(page_title="Participant SKU Ordering & Inventory Dashboard", layout="wide")
 st.title("SKU Demand Summary, Ordering Planner & Impact Dashboard")
 st.caption(
-    "Upload one file per SKU (Excel or CSV) — SKU Name is picked from the file name. "
+    "Upload one file per SKU (Excel or CSV) or a pre-filled Input Sheet. "
     "Edit parameters inline or download/re-upload the template (.xlsx or .csv) to compare Historical vs. Simulated inventory, "
     "savings, fill rates, day-by-day behaviour, and Forecasted Demand scenarios."
 )
@@ -392,18 +392,22 @@ if "participant_daily_df_map" not in st.session_state:
 
 
 # ---------------------------------------------------------
-# SECTION 1: Upload SKU Files, Edit/Re-upload Template & Results
+# SECTION 1: Upload SKU Files or Input Sheet & Set Parameters
 # ---------------------------------------------------------
 final_df = None
 
-with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
+with st.expander("1. Upload SKU Files or Input Sheet & Set Parameters", expanded=True):
+    upload_type = st.radio(
+        "What would you like to upload?",
+        [
+            "Raw SKU files (one file per SKU)",
+            "Pre-filled Input Sheet (.xlsx or .csv — same format as downloaded template)",
+        ],
+        horizontal=True,
+        key="sec1_upload_type",
+    )
+
     c1, c2 = st.columns([3, 1])
-    with c1:
-        uploaded_files = st.file_uploader(
-            "Upload one or more raw SKU files (.xlsx or .csv) — file name = SKU Name",
-            type=["xlsx", "csv"],
-            accept_multiple_files=True,
-        )
     with c2:
         block_size = st.number_input(
             "Block Size (Days)",
@@ -411,146 +415,178 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
             help="Contiguous block size for Block Bootstrapping (10,000 sims, seed=42).",
         )
 
-    if uploaded_files:
-        rows = []
-        skipped = []
-        daily_map = {}
-        daily_df_map = {}
+    base_df = None
+    daily_map = {}
+    daily_df_map = {}
 
-        for f in uploaded_files:
-            sku_name = os.path.splitext(f.name)[0].strip()
-            try:
-                df_raw = read_uploaded_file(f)
-            except Exception as exc:
-                skipped.append(f"{f.name} (read error: {exc})")
-                continue
-
-            if REQUIRED_COLS.issubset(set(df_raw.columns)):
-                metrics, series, daily_full = extract_sku_metrics(df_raw, sku_name)
-                rows.append(metrics)
-                daily_map[sku_name] = series
-                daily_df_map[sku_name] = daily_full
-            else:
-                skipped.append(f"{f.name} (missing required columns)")
-
-        if skipped:
-            st.warning(f"Skipped files: {', '.join(skipped)}")
-
-        if rows:
-            base_df = pd.DataFrame(rows)
-            st.session_state["participant_daily_map"] = daily_map
-            st.session_state["participant_daily_df_map"] = daily_df_map
-
-            st.download_button(
-                label="📥 Download Input Template (.xlsx) to Fill in Excel",
-                data=to_excel_bytes(base_df[TEMPLATE_COLS], sheet_name="SKU_Inputs", editable_cols=set(EDITABLE_COLS)),
-                file_name="SKU_Input_Template.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="download_blank_template",
+    if upload_type == "Raw SKU files (one file per SKU)":
+        with c1:
+            uploaded_files = st.file_uploader(
+                "Upload one or more raw SKU files (.xlsx or .csv) — file name = SKU Name",
+                type=["xlsx", "csv"],
+                accept_multiple_files=True,
+                key="sec1_raw_files",
             )
+        if uploaded_files:
+            rows = []
+            skipped = []
+            for f in uploaded_files:
+                sku_name = os.path.splitext(f.name)[0].strip()
+                try:
+                    df_raw = read_uploaded_file(f)
+                except Exception as exc:
+                    skipped.append(f"{f.name} (read error: {exc})")
+                    continue
 
-            input_mode = st.radio(
-                "Choose how to update input columns:",
-                ["Edit directly in table below", "Re-upload completed template (.xlsx or .csv)"],
-                horizontal=True,
-            )
-
-            if input_mode == "Re-upload completed template (.xlsx or .csv)":
-                filled_tpl = st.file_uploader(
-                    "Upload completed `SKU_Input_Template.xlsx` or `.csv`",
-                    type=["xlsx", "csv"],
-                    key="filled_template",
-                )
-                if filled_tpl:
-                    uploaded_inputs = read_uploaded_file(filled_tpl)
-                    uploaded_inputs.columns = uploaded_inputs.columns.str.strip()
-                    if "SKU Name" in uploaded_inputs.columns:
-                        merge_cols = ["SKU Name"] + [c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
-                        working_df = base_df.drop(
-                            columns=[c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
-                        ).merge(uploaded_inputs[merge_cols], on="SKU Name", how="left")
-                        st.success("Template loaded! You can make further edits directly in the table below.")
-                    else:
-                        st.error("Uploaded file must contain a 'SKU Name' column.")
-                        working_df = base_df.copy()
+                if REQUIRED_COLS.issubset(set(df_raw.columns)):
+                    metrics, series, daily_full = extract_sku_metrics(df_raw, sku_name)
+                    rows.append(metrics)
+                    daily_map[sku_name] = series
+                    daily_df_map[sku_name] = daily_full
                 else:
+                    skipped.append(f"{f.name} (missing required columns)")
+
+            if skipped:
+                st.warning(f"Skipped files: {', '.join(skipped)}")
+            if rows:
+                base_df = pd.DataFrame(rows)
+                st.session_state["participant_daily_map"] = daily_map
+                st.session_state["participant_daily_df_map"] = daily_df_map
+    else:
+        with c1:
+            input_sheet_file = st.file_uploader(
+                "Upload downloaded `SKU_Input_Template.xlsx` / `SKU_Input_Table_Edited.xlsx` (or `.csv`)",
+                type=["xlsx", "csv"],
+                key="sec1_input_sheet_direct",
+            )
+        if input_sheet_file:
+            try:
+                sheet_df = read_uploaded_file(input_sheet_file)
+                sheet_df.columns = sheet_df.columns.str.strip()
+                if "SKU Name" not in sheet_df.columns:
+                    st.error("Uploaded Input Sheet must contain a 'SKU Name' column.")
+                else:
+                    for col in TEMPLATE_COLS:
+                        if col not in sheet_df.columns:
+                            sheet_df[col] = 0.0 if col not in ("SKU Name", "Ordering Category") else ""
+                    base_df = sheet_df[TEMPLATE_COLS].copy()
+                    daily_map = st.session_state.get("participant_daily_map", {})
+                    daily_df_map = st.session_state.get("participant_daily_df_map", {})
+                    st.success(f"Loaded {len(base_df)} SKUs from input sheet!")
+            except Exception as exc:
+                st.error(f"Could not read input sheet: {exc}")
+
+    if base_df is not None and not base_df.empty:
+        st.download_button(
+            label="📥 Download Input Template (.xlsx) to Fill in Excel",
+            data=to_excel_bytes(base_df[TEMPLATE_COLS], sheet_name="SKU_Inputs", editable_cols=set(EDITABLE_COLS)),
+            file_name="SKU_Input_Template.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="download_blank_template",
+        )
+
+        input_mode = st.radio(
+            "Choose how to update input columns:",
+            ["Edit directly in table below", "Re-upload completed template (.xlsx or .csv)"],
+            horizontal=True,
+        )
+
+        if input_mode == "Re-upload completed template (.xlsx or .csv)":
+            filled_tpl = st.file_uploader(
+                "Upload completed `SKU_Input_Template.xlsx` or `.csv`",
+                type=["xlsx", "csv"],
+                key="filled_template",
+            )
+            if filled_tpl:
+                uploaded_inputs = read_uploaded_file(filled_tpl)
+                uploaded_inputs.columns = uploaded_inputs.columns.str.strip()
+                if "SKU Name" in uploaded_inputs.columns:
+                    merge_cols = ["SKU Name"] + [c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
+                    working_df = base_df.drop(
+                        columns=[c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
+                    ).merge(uploaded_inputs[merge_cols], on="SKU Name", how="left")
+                    st.success("Template loaded! You can make further edits directly in the table below.")
+                else:
+                    st.error("Uploaded file must contain a 'SKU Name' column.")
                     working_df = base_df.copy()
             else:
                 working_df = base_df.copy()
+        else:
+            working_df = base_df.copy()
 
-            # Ensure column dtypes match st.data_editor column_config
-            working_df["Ordering Category"] = (
-                working_df["Ordering Category"].fillna("").astype(str).replace("nan", "").str.strip()
-            )
-            for col in ["Unit Value", "Value Contrib %", "Service Level"]:
-                working_df[col] = pd.to_numeric(working_df[col], errors="coerce").fillna(0.0).astype(float)
-            for col in ["Lead Time", "Review Period", "MOQ if any"]:
-                working_df[col] = pd.to_numeric(working_df[col], errors="coerce").fillna(0).astype(int)
+        # Ensure column dtypes match st.data_editor column_config
+        working_df["Ordering Category"] = (
+            working_df["Ordering Category"].fillna("").astype(str).replace("nan", "").str.strip()
+        )
+        for col in ["Unit Value", "Value Contrib %", "Service Level"]:
+            working_df[col] = pd.to_numeric(working_df[col], errors="coerce").fillna(0.0).astype(float)
+        for col in ["Lead Time", "Review Period", "MOQ if any"]:
+            working_df[col] = pd.to_numeric(working_df[col], errors="coerce").fillna(0).astype(int)
 
-            st.subheader("Edit Input Columns (First Column Frozen)")
-            edited_df = st.data_editor(
-                working_df[TEMPLATE_COLS],
-                use_container_width=True,
-                hide_index=True,
-                disabled=["SKU Name", "Average Demand", "CoV", "Hist Avg Inv (Qty)", "Hist Fill Rate %"],
-                column_config={
-                    "SKU Name": st.column_config.TextColumn("SKU Name", pinned=True),
-                    "Average Demand": st.column_config.NumberColumn("Average Demand", format="%.2f"),
-                    "CoV": st.column_config.NumberColumn("CoV", format="%.2f"),
-                    "Unit Value": st.column_config.NumberColumn("Unit Value", min_value=0.0, format="%.2f"),
-                    "Value Contrib %": st.column_config.NumberColumn(
-                        "Value Contrib (%)", min_value=0.0, max_value=100.0, format="%.2f%%"
-                    ),
-                    "Lead Time": st.column_config.NumberColumn("Lead Time (Days)", min_value=0, step=1),
-                    "Review Period": st.column_config.NumberColumn("Review Period (Days)", min_value=0, step=1),
-                    "MOQ if any": st.column_config.NumberColumn("MOQ if any", min_value=0, step=1),
-                    "Ordering Category": st.column_config.TextColumn(
-                        "Ordering Category",
-                        help="Group SKUs ordered together. Leave blank for Unassigned.",
-                    ),
-                    "Service Level": st.column_config.NumberColumn(
-                        "Service Level (%)", min_value=50.0, max_value=99.9, step=0.5, format="%.1f%%"
-                    ),
-                    "Hist Fill Rate %": st.column_config.NumberColumn("Hist Fill Rate (%)", format="%.2f%%"),
-                },
-            )
-
-            st.download_button(
-                label="📥 Download Edited Input Table (.xlsx)",
-                data=to_excel_bytes(
-                    edited_df[TEMPLATE_COLS],
-                    sheet_name="SKU_Inputs",
-                    editable_cols=set(EDITABLE_COLS),
+        st.subheader("Edit Input Columns (First Column Frozen)")
+        edited_df = st.data_editor(
+            working_df[TEMPLATE_COLS],
+            use_container_width=True,
+            hide_index=True,
+            disabled=["SKU Name", "Average Demand", "CoV", "Hist Avg Inv (Qty)", "Hist Fill Rate %"],
+            column_config={
+                "SKU Name": st.column_config.TextColumn("SKU Name", pinned=True),
+                "Average Demand": st.column_config.NumberColumn("Average Demand", format="%.2f"),
+                "CoV": st.column_config.NumberColumn("CoV", format="%.2f"),
+                "Unit Value": st.column_config.NumberColumn("Unit Value", min_value=0.0, format="%.2f"),
+                "Value Contrib %": st.column_config.NumberColumn(
+                    "Value Contrib (%)", min_value=0.0, max_value=100.0, format="%.2f%%"
                 ),
-                file_name="SKU_Input_Table_Edited.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="download_edited_input_table",
-            )
+                "Lead Time": st.column_config.NumberColumn("Lead Time (Days)", min_value=0, step=1),
+                "Review Period": st.column_config.NumberColumn("Review Period (Days)", min_value=0, step=1),
+                "MOQ if any": st.column_config.NumberColumn("MOQ if any", min_value=0, step=1),
+                "Ordering Category": st.column_config.TextColumn(
+                    "Ordering Category",
+                    help="Group SKUs ordered together. Leave blank for Unassigned.",
+                ),
+                "Service Level": st.column_config.NumberColumn(
+                    "Service Level (%)", min_value=50.0, max_value=99.9, step=0.5, format="%.1f%%"
+                ),
+                "Hist Fill Rate %": st.column_config.NumberColumn("Hist Fill Rate (%)", format="%.2f%%"),
+            },
+        )
 
-            final_df = compute_policy_table(edited_df, daily_map, daily_df_map, int(block_size))
+        st.download_button(
+            label="📥 Download Edited Input Table (.xlsx)",
+            data=to_excel_bytes(
+                edited_df[TEMPLATE_COLS],
+                sheet_name="SKU_Inputs",
+                editable_cols=set(EDITABLE_COLS),
+            ),
+            file_name="SKU_Input_Table_Edited.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="download_edited_input_table",
+        )
 
-            st.subheader("Final SKU Summary Table (Green = Saving, Red = Increase)")
-            styled_final = (
-                final_df[FINAL_COLS]
-                .style.map(style_savings, subset=["Inv Saving (Qty)", "Inv Saving (Value)"])
-                .format(TABLE_FORMATS, na_rep="—")
-            )
-            st.dataframe(
-                styled_final,
-                use_container_width=True,
-                hide_index=True,
-                column_config={"SKU Name": st.column_config.TextColumn("SKU Name", pinned=True)},
-            )
+        final_df = compute_policy_table(edited_df, daily_map, daily_df_map, int(block_size))
 
-            st.download_button(
-                label="📥 Download Full Results Table (.xlsx)",
-                data=to_excel_bytes(final_df[FINAL_COLS], sheet_name="Full_Results"),
-                file_name="SKU_Target_Levels_Full.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="download_full_results",
-            )
+        st.subheader("Final SKU Summary Table (Green = Saving, Red = Increase)")
+        styled_final = (
+            final_df[FINAL_COLS]
+            .style.map(style_savings, subset=["Inv Saving (Qty)", "Inv Saving (Value)"])
+            .format(TABLE_FORMATS, na_rep="—")
+        )
+        st.dataframe(
+            styled_final,
+            use_container_width=True,
+            hide_index=True,
+            column_config={"SKU Name": st.column_config.TextColumn("SKU Name", pinned=True)},
+        )
+
+        st.download_button(
+            label="📥 Download Full Results Table (.xlsx)",
+            data=to_excel_bytes(final_df[FINAL_COLS], sheet_name="Full_Results"),
+            file_name="SKU_Target_Levels_Full.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="download_full_results",
+        )
     else:
-        st.info("Upload one or more `.xlsx` or `.csv` files above to get started.")
+        st.info("Upload raw SKU files or a pre-filled Input Sheet above to get started.")
 
 
 # ---------------------------------------------------------
@@ -1041,13 +1077,13 @@ if final_df is not None and not final_df.empty:
             st.info(f"Enter positive **Lead Time** and **Review Period** values in Section 1 for the SKUs in **{selected_cat_sim}** to run the combined ordering simulation.")
 
     # ---------------------------------------------------------
-    # SECTION 7: Forecasted Demand Planning & Simulation
+    # SECTION 7: Forecasted Demand Planning & Dashboard (Forecast-Only)
     # ---------------------------------------------------------
-    with st.expander("7. Forecasted Demand Planning & Simulation (Distribution-Preserving)", expanded=True):
+    with st.expander("7. Forecasted Demand Planning & Dashboard (Distribution-Preserving)", expanded=True):
         st.caption(
             "Enter the **Forecasted Demand** and **Demand Time Frame** for each SKU. "
             "Each SKU's historical daily demand distribution is scaled proportionally (preserving CoV and intermittency), "
-            "and **Target Level (S) / Reorder Point**, **Safety Stock**, and simulations are recalculated from the new demand."
+            "and **Target Level (S) / Reorder Point**, **Safety Stock**, and **Expected Fill Rate (Bootstrap)** are recalculated from the new demand."
         )
 
         # Step 1: Forecast Input Table
@@ -1081,20 +1117,13 @@ if final_df is not None and not final_df.empty:
         hist_daily_avg_arr = pd.to_numeric(final_df["Average Demand"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
         scale_arr = np.where(hist_daily_avg_arr > 0, fc_daily_avg_arr / hist_daily_avg_arr, 0.0)
 
-        # Build scaled daily demand maps preserving exact historical distribution
+        # Build scaled daily demand map preserving exact historical distribution
         fc_daily_map = {}
-        fc_daily_df_map = {}
         hist_daily_map = st.session_state.get("participant_daily_map", {})
-        hist_daily_df_map = st.session_state.get("participant_daily_df_map", {})
-
         for i, sku in enumerate(fc_input_df["SKU Name"].tolist()):
             factor = float(scale_arr[i])
             if sku in hist_daily_map:
                 fc_daily_map[sku] = hist_daily_map[sku] * factor
-            if sku in hist_daily_df_map:
-                scaled_full = hist_daily_df_map[sku].copy()
-                scaled_full["Demand"] = scaled_full["Demand"].to_numpy(dtype=float) * factor
-                fc_daily_df_map[sku] = scaled_full
 
         # Step 2: Editable Policy Input Table with Forecasted Demand
         fc_policy_base = final_df[TEMPLATE_COLS].copy()
@@ -1122,15 +1151,33 @@ if final_df is not None and not final_df.empty:
             key="sec7_policy_editor",
         )
 
-        # Recalculate Target Level / Reorder Point & Simulations on Forecasted Distribution
-        fc_final_df = compute_policy_table(fc_edited_df, fc_daily_map, fc_daily_df_map, int(block_size))
+        # Recalculate Target Level / Reorder Point & Bootstrap Metrics (no historical replay needed)
+        fc_final_df = compute_policy_table(fc_edited_df, fc_daily_map, {}, int(block_size))
         fc_final_df["Scale Factor"] = np.round(scale_arr, 2)
+
+        fc_summary_cols = [
+            "SKU Name",
+            "Scale Factor",
+            "Average Demand",
+            "CoV",
+            "Unit Value",
+            "Lead Time",
+            "Review Period",
+            "MOQ if any",
+            "Suggested Review Period",
+            "Avg Order Size",
+            "Ordering Category",
+            "Service Level",
+            "Target Level",
+            "Safety Stock",
+            "Expected Fill Rate % (Bootstrap)",
+            "Sim Avg Inv (Qty)",
+            "Sim Avg Inv (Value)",
+        ]
 
         st.subheader("Forecasted SKU Summary Table (Recalculated Reorder Point / Target Level)")
         st.dataframe(
-            fc_final_df[["SKU Name", "Scale Factor"] + FINAL_COLS[1:]]
-            .style.map(style_savings, subset=["Inv Saving (Qty)", "Inv Saving (Value)"])
-            .format(TABLE_FORMATS, na_rep="—"),
+            fc_final_df[fc_summary_cols].style.format(TABLE_FORMATS, na_rep="—"),
             use_container_width=True,
             hide_index=True,
             column_config={"SKU Name": st.column_config.TextColumn("SKU Name", pinned=True)},
@@ -1138,73 +1185,43 @@ if final_df is not None and not final_df.empty:
 
         st.download_button(
             label="📥 Download Forecasted Results Table (.xlsx)",
-            data=to_excel_bytes(fc_final_df[["SKU Name", "Scale Factor"] + FINAL_COLS[1:]], sheet_name="Forecast_Results"),
+            data=to_excel_bytes(fc_final_df[fc_summary_cols], sheet_name="Forecast_Results"),
             file_name="SKU_Forecasted_Target_Levels.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             key="download_forecast_results",
         )
 
-        # Step 3: Forecast Impact Dashboard
-        st.subheader("Forecast Impact Dashboard: Historical vs. Forecasted")
-        fk1, fk2, fk3, fk4 = st.columns(4)
-        fk1.metric("Total Hist Avg Inv (Qty)", f"{final_df['Sim Avg Inv (Qty)'].sum():,.0f}")
-        fk2.metric("Total Forecast Sim Avg Inv (Qty)", f"{fc_final_df['Sim Avg Inv (Qty)'].sum():,.0f}")
-        fk3.metric("Avg Forecast Bootstrap Fill Rate", f"{fc_final_df['Expected Fill Rate % (Bootstrap)'].mean():.2f}%")
-        fk4.metric("Avg Forecast Replay Fill Rate", f"{fc_final_df['Realized Fill Rate %'].mean():.2f}%")
+        # Step 3: Forecast Dashboard (Forecast-Only — No Historical Comparison / No Line Graph)
+        st.subheader("Forecast Dashboard")
+        total_fc_avg_inv = float(fc_final_df["Sim Avg Inv (Qty)"].sum())
+        avg_fc_boot_fr = float(fc_final_df["Expected Fill Rate % (Bootstrap)"].mean())
+        avg_fc_tl = float(fc_final_df["Target Level"].mean())
 
+        has_any_val = fc_final_df["Sim Avg Inv (Value)"].notna().any()
+        total_fc_wc = float(fc_final_df["Sim Avg Inv (Value)"].sum()) if has_any_val else None
+
+        fk1, fk2, fk3, fk4 = st.columns(4)
+        fk1.metric("Avg Forecast Fill Rate (Bootstrap)", f"{avg_fc_boot_fr:.2f}%")
+        fk2.metric("Total Forecast Avg Inv (Qty)", f"{total_fc_avg_inv:,.0f}")
+        if total_fc_wc is not None:
+            fk3.metric("Avg Working Capital (Value)", f"{total_fc_wc:,.0f}")
+        else:
+            fk3.metric("Avg Working Capital (Value)", "Enter Unit Value")
+        fk4.metric("Avg Forecast Target Level (S)", f"{avg_fc_tl:,.0f}")
+
+        # Single-series bar chart: Forecasted Target Level (S)
         fig_fc_tl = go.Figure()
         fig_fc_tl.add_trace(go.Bar(
-            x=final_df["SKU Name"], y=final_df["Target Level"], name="Historical Target Level (S)",
-            marker_color="#7CC4FA", text=[f"{v:,.0f}" for v in final_df["Target Level"]], textposition="outside",
-        ))
-        fig_fc_tl.add_trace(go.Bar(
-            x=fc_final_df["SKU Name"], y=fc_final_df["Target Level"], name="Forecasted Target Level (S)",
-            marker_color="#FFA15A", text=[f"{v:,.0f}" for v in fc_final_df["Target Level"]], textposition="outside",
+            x=fc_final_df["SKU Name"],
+            y=fc_final_df["Target Level"],
+            name="Forecasted Target Level (S)",
+            marker_color="#FFA15A",
+            text=[f"{v:,.0f}" for v in fc_final_df["Target Level"]],
+            textposition="outside",
         ))
         fig_fc_tl = style_plotly_fig(fig_fc_tl)
-        fig_fc_tl.update_layout(barmode="group", yaxis_title="Target Level / Reorder Point (Units)")
-        st.plotly_chart(fig_fc_tl, use_container_width=True, key="sec7_target_compare_chart")
-
-        # Step 4: Day-by-Day Forecasted Simulation Chart
-        fc_sim_sku = st.selectbox(
-            "Select an SKU to view day-by-day Forecasted Physical Inventory simulation:",
-            options=fc_final_df["SKU Name"].tolist(),
-            key="sec7_selected_sim_sku",
+        fig_fc_tl.update_layout(
+            xaxis_title="SKU Name",
+            yaxis_title="Target Level / Reorder Point (Units)",
         )
-        fc_row = fc_final_df[fc_final_df["SKU Name"] == fc_sim_sku].iloc[0]
-        fc_lt = int(pd.to_numeric(fc_row["Lead Time"], errors="coerce") or 0)
-        fc_rp = int(pd.to_numeric(fc_row["Review Period"], errors="coerce") or 0)
-        fc_tl = int(pd.to_numeric(fc_row["Target Level"], errors="coerce") or 0)
-        fc_moq = float(pd.to_numeric(fc_row["MOQ if any"], errors="coerce") or 0.0)
-
-        if fc_sim_sku in fc_daily_df_map and fc_rp > 0 and fc_tl > 0:
-            fc_sim_df = run_periodic_simulation(
-                daily_df=fc_daily_df_map[fc_sim_sku],
-                lead_time=fc_lt, review_period=fc_rp, target_level=fc_tl, moq=fc_moq,
-            )
-
-            fig_fc_phys = go.Figure()
-            fig_fc_phys.add_trace(go.Scatter(
-                x=fc_sim_df["Date"], y=fc_sim_df["Physical Inventory"], mode="lines",
-                name="Forecasted Physical Inventory", line=dict(color="#FFA15A", width=2),
-            ))
-            fc_reorders = fc_sim_df[fc_sim_df["New Order"] > 0]
-            fig_fc_phys.add_trace(go.Scatter(
-                x=fc_reorders["Date"], y=fc_reorders["Physical Inventory"], mode="markers",
-                name="Reorder Trigger", marker=dict(color="green", symbol="triangle-up", size=10),
-            ))
-            fc_stockouts = fc_sim_df[fc_sim_df["Daily Lost Sales"] > 0]
-            fig_fc_phys.add_trace(go.Scatter(
-                x=fc_stockouts["Date"], y=fc_stockouts["Physical Inventory"], mode="markers",
-                name="Lost Sale (Stockout)", marker=dict(color="red", symbol="triangle-up", size=10),
-            ))
-            fig_fc_phys.add_hline(y=fc_tl, line_dash="dash", line_color="gray", annotation_text="Forecast Target Level (S)", annotation_font_color="white")
-            st.plotly_chart(style_plotly_fig(fig_fc_phys), use_container_width=True, key="sec7_phys_inv_chart")
-            st.caption(
-                f"**SKU:** {fc_sim_sku} | **Scale:** {fc_row['Scale Factor']:.2f}x | **Lead Time:** {fc_lt}d | "
-                f"**Review Period:** {fc_rp}d | **Forecast Target Level (S):** {fc_tl:,} | **MOQ:** {fc_moq:,.0f} | "
-                f"**Realized Fill Rate:** {fc_row['Realized Fill Rate %']:.2f}% | "
-                f"**Expected (Bootstrap):** {fc_row['Expected Fill Rate % (Bootstrap)']:.2f}%"
-            )
-        else:
-            st.info(f"Enter a positive **Lead Time** and **Review Period** for **{fc_sim_sku}** in the Forecasted SKU Input Table above to run the day-by-day simulation.")
+        st.plotly_chart(fig_fc_tl, use_container_width=True, key="sec7_target_only_chart")
