@@ -123,8 +123,8 @@ def style_plotly_fig(fig, y_range=None):
             orientation="h",
             yanchor="bottom",
             y=1.02,
-            xanchor="right",
-            x=1,
+            xanchor="left",
+            x=0,
         ),
         margin=dict(l=20, r=20, t=40, b=20),
     )
@@ -544,7 +544,7 @@ if final_df is not None and not final_df.empty:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
-    # SECTION 3: Visual Impact Dashboard (Two Separate Rows + Difference Bar)
+    # SECTION 3: Visual Impact Dashboard (Dual-Axis Saving Line + Separate Rows)
     with st.expander("3. Visual Impact Dashboard", expanded=True):
         all_skus = final_df["SKU Name"].tolist()
         selected_skus = st.multiselect(
@@ -590,7 +590,7 @@ if final_df is not None and not final_df.empty:
                     delta_color="normal",
                 )
 
-            # Row 1: Average Inventory Qty (Historical vs. Simulated + Difference)
+            # Row 1: Average Inventory Qty (2 Bars on Left Axis + Saving Line on Right Axis)
             st.subheader("Average Inventory: Historical vs. Simulated (Qty)")
             inv_saving = dash_df["Inv Saving (Qty)"].round(0)
             fig_inv = go.Figure()
@@ -601,6 +601,7 @@ if final_df is not None and not final_df.empty:
                 marker_color="#7CC4FA",
                 text=[f"{v:,.0f}" for v in dash_df["Hist Avg Inv (Qty)"]],
                 textposition="outside",
+                yaxis="y1",
             ))
             fig_inv.add_trace(go.Bar(
                 x=dash_df["SKU Name"],
@@ -609,17 +610,50 @@ if final_df is not None and not final_df.empty:
                 marker_color="#0068C9",
                 text=[f"{v:,.0f}" for v in dash_df["Sim Avg Inv (Qty)"]],
                 textposition="outside",
+                yaxis="y1",
             ))
-            fig_inv.add_trace(go.Bar(
+            fig_inv.add_trace(go.Scatter(
                 x=dash_df["SKU Name"],
                 y=inv_saving,
                 name="Saving / Diff (Hist − Sim)",
-                marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in inv_saving],
+                mode="lines+markers+text",
+                line=dict(color="#00CC96", width=2.5),
+                marker=dict(
+                    size=9,
+                    color=["#00CC96" if v >= 0 else "#EF553B" for v in inv_saving],
+                ),
                 text=[f"{v:+,.0f}" for v in inv_saving],
-                textposition="outside",
+                textposition="top center",
+                yaxis="y2",
             ))
-            fig_inv.update_layout(barmode="group", yaxis_title="Units")
-            st.plotly_chart(style_plotly_fig(fig_inv), use_container_width=True)
+            fig_inv = style_plotly_fig(fig_inv)
+            fig_inv.update_layout(
+                barmode="group",
+                yaxis=dict(
+                    title="Avg Inventory (Units)",
+                    showline=True,
+                    linewidth=1,
+                    linecolor="gray",
+                    gridcolor="#2b2b2b",
+                    rangemode="tozero",
+                ),
+                yaxis2=dict(
+                    title="Saving / Diff (Units)",
+                    overlaying="y",
+                    side="right",
+                    showgrid=False,
+                    zeroline=True,
+                    zerolinecolor="#555555",
+                ),
+                legend=dict(
+                    orientation="h",
+                    yanchor="bottom",
+                    y=1.02,
+                    xanchor="left",
+                    x=0,
+                ),
+            )
+            st.plotly_chart(fig_inv, use_container_width=True)
 
             # Row 2: Fill Rate % Line Trend (Full Width, Zoomed Axis)
             min_fr = float(min(dash_df["Simulated Fill Rate %"].min(), dash_df["Hist Fill Rate %"].min()))
@@ -649,7 +683,7 @@ if final_df is not None and not final_df.empty:
             fig_fr_line.update_layout(yaxis_title="Fill Rate (%)")
             st.plotly_chart(style_plotly_fig(fig_fr_line, y_range=fr_y_range), use_container_width=True)
 
-            # Optional Row 3: Inventory Value Comparison (with Difference)
+            # Optional Row 3: Inventory Value Comparison (2 Bars + Saving Line on Right Axis)
             if dash_df["Hist Avg Inv (Value)"].notna().any():
                 st.subheader("Average Inventory Value: Historical vs. Simulated")
                 val_df = dash_df.dropna(subset=["Hist Avg Inv (Value)"])
@@ -662,6 +696,7 @@ if final_df is not None and not final_df.empty:
                     marker_color="#7CC4FA",
                     text=[f"{v:,.0f}" for v in val_df["Hist Avg Inv (Value)"]],
                     textposition="outside",
+                    yaxis="y1",
                 ))
                 fig_val.add_trace(go.Bar(
                     x=val_df["SKU Name"],
@@ -670,17 +705,50 @@ if final_df is not None and not final_df.empty:
                     marker_color="#0068C9",
                     text=[f"{v:,.0f}" for v in val_df["Sim Avg Inv (Value)"]],
                     textposition="outside",
+                    yaxis="y1",
                 ))
-                fig_val.add_trace(go.Bar(
+                fig_val.add_trace(go.Scatter(
                     x=val_df["SKU Name"],
                     y=val_saving,
                     name="Saving / Diff (Hist − Sim)",
-                    marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in val_saving],
+                    mode="lines+markers+text",
+                    line=dict(color="#00CC96", width=2.5),
+                    marker=dict(
+                        size=9,
+                        color=["#00CC96" if v >= 0 else "#EF553B" for v in val_saving],
+                    ),
                     text=[f"{v:+,.0f}" for v in val_saving],
-                    textposition="outside",
+                    textposition="top center",
+                    yaxis="y2",
                 ))
-                fig_val.update_layout(barmode="group", yaxis_title="Value")
-                st.plotly_chart(style_plotly_fig(fig_val), use_container_width=True)
+                fig_val = style_plotly_fig(fig_val)
+                fig_val.update_layout(
+                    barmode="group",
+                    yaxis=dict(
+                        title="Avg Inventory Value",
+                        showline=True,
+                        linewidth=1,
+                        linecolor="gray",
+                        gridcolor="#2b2b2b",
+                        rangemode="tozero",
+                    ),
+                    yaxis2=dict(
+                        title="Saving / Diff (Value)",
+                        overlaying="y",
+                        side="right",
+                        showgrid=False,
+                        zeroline=True,
+                        zerolinecolor="#555555",
+                    ),
+                    legend=dict(
+                        orientation="h",
+                        yanchor="bottom",
+                        y=1.02,
+                        xanchor="left",
+                        x=0,
+                    ),
+                )
+                st.plotly_chart(fig_val, use_container_width=True)
             else:
                 st.info("Enter a positive **Unit Value** for any SKU above to unlock the Inventory Value comparison chart.")
         else:
