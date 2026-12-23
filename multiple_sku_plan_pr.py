@@ -618,7 +618,7 @@ if final_df is not None and not final_df.empty:
                     x=0,
                 ),
             )
-            st.plotly_chart(fig_val_s2, use_container_width=True)
+            st.plotly_chart(fig_val_s2, use_container_width=True, key="sec2_inv_val_chart")
         elif not filtered_df.empty:
             st.info("Enter a positive **Unit Value** for **all SKUs** in this selection to unlock the Average Inventory Value comparison chart.")
 
@@ -737,7 +737,7 @@ if final_df is not None and not final_df.empty:
                     x=0,
                 ),
             )
-            st.plotly_chart(fig_inv, use_container_width=True)
+            st.plotly_chart(fig_inv, use_container_width=True, key="sec3_inv_qty_chart")
 
             # Row 2: Fill Rate % Line Trend (Full Width, Zoomed Axis)
             min_fr = float(min(dash_df["Simulated Fill Rate %"].min(), dash_df["Hist Fill Rate %"].min()))
@@ -765,7 +765,7 @@ if final_df is not None and not final_df.empty:
                 textposition="bottom center",
             ))
             fig_fr_line.update_layout(yaxis_title="Fill Rate (%)")
-            st.plotly_chart(style_plotly_fig(fig_fr_line, y_range=fr_y_range), use_container_width=True)
+            st.plotly_chart(style_plotly_fig(fig_fr_line, y_range=fr_y_range), use_container_width=True, key="sec3_fr_line_chart")
 
             # Optional Row 3: Inventory Value Comparison (2 Bars + Saving % Line on Right Axis)
             if dash_df["Hist Avg Inv (Value)"].notna().any():
@@ -838,7 +838,7 @@ if final_df is not None and not final_df.empty:
                         x=0,
                     ),
                 )
-                st.plotly_chart(fig_val, use_container_width=True)
+                st.plotly_chart(fig_val, use_container_width=True, key="sec3_inv_val_chart")
             else:
                 st.info("Enter a positive **Unit Value** for any SKU above to unlock the Inventory Value comparison chart.")
         else:
@@ -921,7 +921,7 @@ if final_df is not None and not final_df.empty:
                 )
 
                 fig_phys = style_plotly_fig(fig_phys)
-                st.plotly_chart(fig_phys, use_container_width=True)
+                st.plotly_chart(fig_phys, use_container_width=True, key="sec4_phys_inv_chart")
                 st.caption(
                     f"**SKU:** {selected_sim_sku} | **Lead Time:** {sku_lt}d | **Review Period:** {sku_rp}d | "
                     f"**Target Level (S):** {sku_tl:,} | **MOQ:** {sku_moq:,.0f}"
@@ -977,7 +977,7 @@ if final_df is not None and not final_df.empty:
                         x=1,
                     ),
                 )
-                st.plotly_chart(fig_orders, use_container_width=True)
+                st.plotly_chart(fig_orders, use_container_width=True, key="sec4_orders_chart")
             else:
                 st.info(
                     f"Enter a positive **Lead Time** and **Review Period** for **{selected_sim_sku}** "
@@ -1075,7 +1075,7 @@ if final_df is not None and not final_df.empty:
             ))
             fig_tot_qty = style_plotly_fig(fig_tot_qty)
             fig_tot_qty.update_layout(xaxis_title="Date", yaxis_title="Total Inventory (Units)")
-            st.plotly_chart(fig_tot_qty, use_container_width=True)
+            st.plotly_chart(fig_tot_qty, use_container_width=True, key="sec5_tot_qty_chart")
 
             # 2. Total Inventory by Value Over Time (only if every SKU has a positive Unit Value)
             if all_have_value_cat:
@@ -1092,7 +1092,7 @@ if final_df is not None and not final_df.empty:
                 ))
                 fig_tot_val = style_plotly_fig(fig_tot_val)
                 fig_tot_val.update_layout(xaxis_title="Date", yaxis_title="Total Inventory (Value)")
-                st.plotly_chart(fig_tot_val, use_container_width=True)
+                st.plotly_chart(fig_tot_val, use_container_width=True, key="sec5_tot_val_chart")
             else:
                 st.info("Enter a positive **Unit Value** for **every SKU** in this category to unlock the Total Inventory Value chart.")
 
@@ -1109,7 +1109,7 @@ if final_df is not None and not final_df.empty:
                 ))
             fig_dem = style_plotly_fig(fig_dem)
             fig_dem.update_layout(xaxis_title="Date", yaxis_title="Daily Demand (Units)")
-            st.plotly_chart(fig_dem, use_container_width=True)
+            st.plotly_chart(fig_dem, use_container_width=True, key="sec5_demand_chart")
 
             # 4. Bar Graph: Quantity Ordered by Each Product
             st.subheader(f"Quantity Ordered by Each Product ({selected_cat_sim})")
@@ -1131,7 +1131,7 @@ if final_df is not None and not final_df.empty:
                     xaxis_title="SKU Name",
                     yaxis_title="Total Quantity Ordered (Units)",
                 )
-                st.plotly_chart(fig_ord_sku, use_container_width=True)
+                st.plotly_chart(fig_ord_sku, use_container_width=True, key="sec5_ord_sku_chart")
 
                 with st.expander("View Combined Order Log (Date × SKU)", expanded=False):
                     pivot_ord = ord_all_df.pivot_table(
