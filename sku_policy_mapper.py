@@ -336,6 +336,13 @@ def derive_policy(
 
     out["Target Service Level %"] = out.apply(get_sl, axis=1)
 
+    # Diagnostic warnings so users know immediately if inputs are missing
+    if out["Lead Time (Days)"].isna().all() or (out["Lead Time (Days)"].fillna(0) <= 0).all():
+        st.warning("Enter a positive value in **Lead Time (Days)** to calculate Safety Stock, ROP, and Working Capital jumps.")
+
+    if not daily_map:
+        st.warning("Daily demand history not found in session. Please upload the raw SKU workbook(s) in **Section 1** first so Block Bootstrapping can run.")
+
     # 5. Block-Bootstrapped SS, ROP, Min-Max & Empirical Inflection
     sim_curves = {}
     ss_list, rop_list, inf_list = [], [], []
