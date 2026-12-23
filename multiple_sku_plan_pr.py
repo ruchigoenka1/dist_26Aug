@@ -105,11 +105,11 @@ def block_bootstrap_target_ss_fillrate(
 
     if mean_demand > 0:
         expected_shortage = float(np.maximum(0.0, sim_totals - target).mean())
-        sim_fill_rate = (1.0 - (expected_shortage / mean_demand)) * 100.0
+        bootstrap_fill_rate = (1.0 - (expected_shortage / mean_demand)) * 100.0
     else:
-        sim_fill_rate = 100.0
+        bootstrap_fill_rate = 100.0
 
-    return int(np.ceil(target)), ss, round(np.clip(sim_fill_rate, 0.0, 100.0), 2)
+    return int(np.ceil(target)), ss, round(np.clip(bootstrap_fill_rate, 0.0, 100.0), 2)
 
 
 def style_plotly_fig(fig, y_range=None):
@@ -232,8 +232,10 @@ TABLE_FORMATS = {
     "Avg Order Size": "{:,.0f}",
     "Service Level": "{:.1f}%",
     "Target Level": "{:,.0f}",
+    "Safety Stock": "{:,.0f}",
     "Hist Fill Rate %": "{:.2f}%",
-    "Simulated Fill Rate %": "{:.2f}%",
+    "Realized Fill Rate %": "{:.2f}%",
+    "Expected Fill Rate % (Bootstrap)": "{:.2f}%",
     "Hist Avg Inv (Qty)": "{:,.0f}",
     "Sim Avg Inv (Qty)": "{:,.0f}",
     "Inv Saving (Qty)": "{:,.0f}",
@@ -282,7 +284,8 @@ FINAL_COLS = [
     "Service Level",
     "Target Level",
     "Hist Fill Rate %",
-    "Simulated Fill Rate %",
+    "Realized Fill Rate %",
+    "Expected Fill Rate % (Bootstrap)",
     "Hist Avg Inv (Qty)",
     "Sim Avg Inv (Qty)",
     "Inv Saving (Qty)",
@@ -437,11 +440,13 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
                 key="download_edited_input_table",
             )
 
-            # Compute Derived Policy, Simulated Inventory, Fill Rate & Savings
+            # Compute Derived Policy, Bootstrap Expected Fill Rate, Historical Replay Realized Fill Rate & Savings
             final_df = edited_df.copy()
             target_levels = []
+            safety_stocks = []
             sim_avg_inv_qty_list = []
-            sim_fill_rates = []
+            bootstrap_fill_rates = []
+            realized_fill_rates = []
 
             for _, r in final_df.iterrows():
                 sku = r["SKU Name"]
@@ -454,7 +459,7 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
 
                 avg_order_qty = max(moq, add * rp)
                 if protection_days > 0 and sku in daily_map:
-                    tl, ss, sim_fr = block_bootstrap_target_ss_fillrate(
+                    tl, ss, boot_fr = block_bootstrap_target_ss_fillrate(
                         daily_demand=daily_map[sku],
                         protection_days=protection_days,
                         service_level_pct=sl,
@@ -465,11 +470,28 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
                     )
                     sim_avg_inv = ss + 0.5 * avg_order_qty
                 else:
-                    tl, sim_avg_inv, sim_fr = 0, 0.0, 0.0
+                    tl, ss, sim_avg_inv, boot_fr = 0, 0.0, 0.0, 0.0
+
+                # Historical Demand Replay (for Realized Fill Rate %)
+                if rp > 0 and tl > 0 and sku in daily_df_map:
+                    replay_df = run_periodic_simulation(
+                        daily_df=daily_df_map[sku],
+                        lead_time=lt,
+                        review_period=rp,
+                        target_level=tl,
+                        moq=moq,
+                    )
+                    tot_dem = float(replay_df["Demand"].sum())
+                    tot_lost = float(replay_df["Daily Lost Sales"].sum())
+                    realized_fr = round(((tot_dem - tot_lost) / tot_dem * 100.0), 2) if tot_dem > 0 else 100.0
+                else:
+                    realized_fr = 0.0
 
                 target_levels.append(tl)
+                safety_stocks.append(round(ss, 0))
                 sim_avg_inv_qty_list.append(round(sim_avg_inv, 0))
-                sim_fill_rates.append(sim_fr)
+                bootstrap_fill_rates.append(boot_fr)
+                realized_fill_rates.append(realized_fr)
 
             avg_dem_arr = pd.to_numeric(final_df["Average Demand"], errors="coerce").fillna(0.0)
             rp_arr = pd.to_numeric(final_df["Review Period"], errors="coerce").fillna(0.0)
@@ -484,7 +506,9 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
             )
             final_df["Avg Order Size"] = np.ceil(np.maximum(moq_arr, avg_dem_arr * rp_arr)).astype(int)
             final_df["Target Level"] = target_levels
-            final_df["Simulated Fill Rate %"] = sim_fill_rates
+            final_df["Safety Stock"] = safety_stocks
+            final_df["Realized Fill Rate %"] = realized_fill_rates
+            final_df["Expected Fill Rate % (Bootstrap)"] = bootstrap_fill_rates
             final_df["Sim Avg Inv (Qty)"] = sim_avg_inv_qty_list
 
             final_df["Inv Saving (Qty)"] = (
@@ -535,7 +559,7 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
 
 
 # ---------------------------------------------------------
-# SECTIONS 2, 3, 4, 5 (All Collapsible)
+# SECTIONS 2, 3, 4, 5, 6 (All Collapsible)
 # ---------------------------------------------------------
 if final_df is not None and not final_df.empty:
     # SECTION 2: Filter by Ordering Category
@@ -578,7 +602,6 @@ if final_df is not None and not final_df.empty:
             key="download_filtered_results",
         )
 
-        # Show Average Inventory Value chart ONLY if all SKUs in selection have a positive Unit Value
         all_have_value_sec2 = (
             not filtered_df.empty
             and (pd.to_numeric(filtered_df["Unit Value"], errors="coerce").fillna(0.0) > 0).all()
@@ -656,8 +679,8 @@ if final_df is not None and not final_df.empty:
         elif not filtered_df.empty:
             st.info("Enter a positive **Unit Value** for **all SKUs** in this selection to unlock the Average Inventory Value comparison chart.")
 
-    # SECTION 3: Visual Impact Dashboard (Dual-Axis Saving % Line + Separate Rows)
-    with st.expander("3. Visual Impact Dashboard", expanded=True):
+    # SECTION 3: Visual Impact Dashboard (Historical Demand Replay)
+    with st.expander("3. Visual Impact Dashboard (Historical Demand Replay)", expanded=True):
         all_skus = final_df["SKU Name"].tolist()
         selected_skus = st.multiselect(
             "Choose one or more SKUs to compare:",
@@ -684,7 +707,7 @@ if final_df is not None and not final_df.empty:
                 delta=f"{save_qty_pct:.2f}% saved",
                 delta_color="normal",
             )
-            k5.metric("Avg Simulated Fill Rate", f"{dash_df['Simulated Fill Rate %'].mean():.2f}%")
+            k5.metric("Avg Realized Fill Rate (Replay)", f"{dash_df['Realized Fill Rate %'].mean():.2f}%")
 
             if dash_df["Hist Avg Inv (Value)"].notna().any():
                 total_hist_val = dash_df["Hist Avg Inv (Value)"].sum()
@@ -773,12 +796,12 @@ if final_df is not None and not final_df.empty:
             )
             st.plotly_chart(fig_inv, use_container_width=True, key="sec3_inv_qty_chart")
 
-            # Row 2: Fill Rate % Line Trend (Full Width, Zoomed Axis)
-            min_fr = float(min(dash_df["Simulated Fill Rate %"].min(), dash_df["Hist Fill Rate %"].min()))
+            # Row 2: Realized Fill Rate % Line Trend (Historical Demand Replay)
+            min_fr = float(min(dash_df["Realized Fill Rate %"].min(), dash_df["Hist Fill Rate %"].min()))
             zoom_floor = max(0.0, min_fr - 2.0) if min_fr < 100.0 else 95.0
             fr_y_range = [zoom_floor, 100.5]
 
-            st.subheader("Fill Rate %: Historical vs. Simulated — Line Trend")
+            st.subheader("Fill Rate %: Historical vs. Realized Replay (Same Historical Demand)")
             fig_fr_line = go.Figure()
             fig_fr_line.add_trace(go.Scatter(
                 x=dash_df["SKU Name"],
@@ -790,16 +813,17 @@ if final_df is not None and not final_df.empty:
             ))
             fig_fr_line.add_trace(go.Scatter(
                 x=dash_df["SKU Name"],
-                y=dash_df["Simulated Fill Rate %"],
+                y=dash_df["Realized Fill Rate %"],
                 mode="lines+markers+text",
-                name="Simulated Fill Rate %",
+                name="Realized Fill Rate % (Replay)",
                 line=dict(color="#00CC96", width=2.5),
                 marker=dict(size=9),
-                text=[f"{v:.2f}%" for v in dash_df["Simulated Fill Rate %"]],
+                text=[f"{v:.2f}%" for v in dash_df["Realized Fill Rate %"]],
                 textposition="bottom center",
             ))
             fig_fr_line.update_layout(yaxis_title="Fill Rate (%)")
             st.plotly_chart(style_plotly_fig(fig_fr_line, y_range=fr_y_range), use_container_width=True, key="sec3_fr_line_chart")
+            st.caption("Matches the day-by-day replay in Section 5 using your exact chronological historical demand.")
 
             # Row 3: Average Inventory Value (2 Bars + Saving % Line on Right Axis)
             all_have_value_sec3 = (
@@ -881,14 +905,74 @@ if final_df is not None and not final_df.empty:
         else:
             st.info("Select at least one SKU to display the dashboard.")
 
-    # SECTION 4: Physical Inventory vs Historical + Order Placement & MOQ Diagnostics
-    with st.expander("4. Physical Inventory vs Historical", expanded=True):
+    # SECTION 4: Simulated Fill Rate (Block Bootstrap Monte Carlo)
+    with st.expander("4. Simulated Fill Rate (10,000-Sim Block Bootstrap Monte Carlo)", expanded=True):
+        st.caption(
+            f"Uses **10,000 resampled protection-period (Lead Time + Review Period) windows** built from "
+            f"contiguous **{int(block_size)}-day blocks** of your in-stock daily demand (seed=42). "
+            "Unlike the single historical replay in Section 3, this estimates future stockout risk across "
+            "many possible demand streaks."
+        )
+
+        mc_cols = [
+            "SKU Name",
+            "Service Level",
+            "Lead Time",
+            "Review Period",
+            "Target Level",
+            "Safety Stock",
+            "Realized Fill Rate %",
+            "Expected Fill Rate % (Bootstrap)",
+        ]
+        st.dataframe(
+            final_df[mc_cols].style.format(TABLE_FORMATS, na_rep="—"),
+            use_container_width=True,
+            hide_index=True,
+            column_config={"SKU Name": st.column_config.TextColumn("SKU Name", pinned=True)},
+        )
+
+        min_mc_fr = float(
+            min(
+                final_df["Expected Fill Rate % (Bootstrap)"].min(),
+                final_df["Realized Fill Rate %"].min(),
+            )
+        )
+        mc_zoom_floor = max(0.0, min_mc_fr - 2.0) if min_mc_fr < 100.0 else 95.0
+
+        fig_mc = go.Figure()
+        fig_mc.add_trace(go.Scatter(
+            x=final_df["SKU Name"],
+            y=final_df["Realized Fill Rate %"],
+            mode="lines+markers",
+            name="Realized Fill Rate % (Historical Replay)",
+            line=dict(color="#7CC4FA", width=2, dash="dash"),
+            marker=dict(size=8),
+        ))
+        fig_mc.add_trace(go.Scatter(
+            x=final_df["SKU Name"],
+            y=final_df["Expected Fill Rate % (Bootstrap)"],
+            mode="lines+markers+text",
+            name="Expected Fill Rate % (Bootstrap Monte Carlo)",
+            line=dict(color="#FFA15A", width=2.5),
+            marker=dict(size=9),
+            text=[f"{v:.2f}%" for v in final_df["Expected Fill Rate % (Bootstrap)"]],
+            textposition="bottom center",
+        ))
+        fig_mc.update_layout(yaxis_title="Fill Rate (%)")
+        st.plotly_chart(
+            style_plotly_fig(fig_mc, y_range=[mc_zoom_floor, 100.5]),
+            use_container_width=True,
+            key="sec4_bootstrap_fr_chart",
+        )
+
+    # SECTION 5: Physical Inventory vs Historical + Order Placement & MOQ Diagnostics
+    with st.expander("5. Physical Inventory vs Historical (Day-by-Day Replay)", expanded=True):
         sim_sku_options = final_df["SKU Name"].tolist()
         if sim_sku_options:
             selected_sim_sku = st.selectbox(
                 "Select an SKU to view day-by-day Physical Inventory vs. Historical simulation:",
                 options=sim_sku_options,
-                key="sec4_selected_sku",
+                key="sec5_selected_sku",
             )
 
             sku_row = final_df[final_df["SKU Name"] == selected_sim_sku].iloc[0]
@@ -958,10 +1042,11 @@ if final_df is not None and not final_df.empty:
                 )
 
                 fig_phys = style_plotly_fig(fig_phys)
-                st.plotly_chart(fig_phys, use_container_width=True, key="sec4_phys_inv_chart")
+                st.plotly_chart(fig_phys, use_container_width=True, key="sec5_phys_inv_chart")
                 st.caption(
                     f"**SKU:** {selected_sim_sku} | **Lead Time:** {sku_lt}d | **Review Period:** {sku_rp}d | "
-                    f"**Target Level (S):** {sku_tl:,} | **MOQ:** {sku_moq:,.0f}"
+                    f"**Target Level (S):** {sku_tl:,} | **MOQ:** {sku_moq:,.0f} | "
+                    f"**Realized Fill Rate (Replay):** {sku_row['Realized Fill Rate %']:.2f}%"
                 )
 
                 # Order Placement & MOQ Diagnostics (Simulated Case)
@@ -1014,20 +1099,20 @@ if final_df is not None and not final_df.empty:
                         x=1,
                     ),
                 )
-                st.plotly_chart(fig_orders, use_container_width=True, key="sec4_orders_chart")
+                st.plotly_chart(fig_orders, use_container_width=True, key="sec5_orders_chart")
             else:
                 st.info(
                     f"Enter a positive **Lead Time** and **Review Period** for **{selected_sim_sku}** "
                     "in Section 1 to generate the day-by-day simulation chart."
                 )
 
-    # SECTION 5: Combined Ordering Simulation by Category
-    with st.expander("5. Combined Ordering Simulation by Category", expanded=True):
+    # SECTION 6: Combined Ordering Simulation by Category
+    with st.expander("6. Combined Ordering Simulation by Category", expanded=True):
         cat_options = sorted(final_df["Ordering Category"].unique().tolist())
         selected_cat_sim = st.selectbox(
             "Select an Ordering Category to simulate combined orders:",
             options=cat_options,
-            key="sec5_selected_category",
+            key="sec6_selected_category",
         )
 
         cat_df = final_df[final_df["Ordering Category"] == selected_cat_sim].reset_index(drop=True)
@@ -1112,7 +1197,7 @@ if final_df is not None and not final_df.empty:
             ))
             fig_tot_qty = style_plotly_fig(fig_tot_qty)
             fig_tot_qty.update_layout(xaxis_title="Date", yaxis_title="Total Inventory (Units)")
-            st.plotly_chart(fig_tot_qty, use_container_width=True, key="sec5_tot_qty_chart")
+            st.plotly_chart(fig_tot_qty, use_container_width=True, key="sec6_tot_qty_chart")
 
             # 2. Total Inventory by Value Over Time (only if every SKU has a positive Unit Value)
             if all_have_value_cat:
@@ -1129,7 +1214,7 @@ if final_df is not None and not final_df.empty:
                 ))
                 fig_tot_val = style_plotly_fig(fig_tot_val)
                 fig_tot_val.update_layout(xaxis_title="Date", yaxis_title="Total Inventory (Value)")
-                st.plotly_chart(fig_tot_val, use_container_width=True, key="sec5_tot_val_chart")
+                st.plotly_chart(fig_tot_val, use_container_width=True, key="sec6_tot_val_chart")
             else:
                 st.info("Enter a positive **Unit Value** for **every SKU** in this category to unlock the Total Inventory Value chart.")
 
@@ -1146,7 +1231,7 @@ if final_df is not None and not final_df.empty:
                 ))
             fig_dem = style_plotly_fig(fig_dem)
             fig_dem.update_layout(xaxis_title="Date", yaxis_title="Daily Demand (Units)")
-            st.plotly_chart(fig_dem, use_container_width=True, key="sec5_demand_chart")
+            st.plotly_chart(fig_dem, use_container_width=True, key="sec6_demand_chart")
 
             # 4. Bar Graph: Quantity Ordered by Each Product
             st.subheader(f"Quantity Ordered by Each Product ({selected_cat_sim})")
@@ -1168,7 +1253,7 @@ if final_df is not None and not final_df.empty:
                     xaxis_title="SKU Name",
                     yaxis_title="Total Quantity Ordered (Units)",
                 )
-                st.plotly_chart(fig_ord_sku, use_container_width=True, key="sec5_ord_sku_chart")
+                st.plotly_chart(fig_ord_sku, use_container_width=True, key="sec6_ord_sku_chart")
 
                 with st.expander("View Combined Order Log (Date × SKU)", expanded=False):
                     pivot_ord = ord_all_df.pivot_table(
