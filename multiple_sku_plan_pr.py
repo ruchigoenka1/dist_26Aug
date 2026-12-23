@@ -8,7 +8,7 @@ st.set_page_config(page_title="Participant SKU Ordering & Target Level Tool", la
 st.title("SKU Demand Summary & Ordering Together Planner")
 st.caption(
     "Upload one file per SKU (Excel or CSV). The SKU Name is picked automatically from the file name. "
-    "Edit Lead Time, Review Period, MOQ, Ordering Category, and Service Level to calculate Target Levels."
+    "Edit Lead Time, Review Period, MOQ, Ordering Category, and Service Level to calculate Target Levels, Avg Order Size, and Suggested Review Period."
 )
 
 REQUIRED_COLS = {"Date", "Opening Balance", "Demand/Sales", "Receiving", "Closing Balance"}
@@ -61,6 +61,8 @@ def extract_sku_metrics(df: pd.DataFrame, sku_name: str) -> tuple[dict, np.ndarr
         "Lead Time": 0,
         "Review Period": 0,
         "MOQ if any": 0,
+        "Suggested Review Period": 0,
+        "Avg Order Size": 0,
         "Ordering Category": "",
         "Service Level": 95.0,
         "Target Level": 0,
@@ -105,7 +107,7 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "SKU_Target_Levels") -> b
 
 
 # ---------------------------------------------------------
-# SECTION 1: Upload SKU Files & Editable 10-Column Table
+# SECTION 1: Upload SKU Files & Editable Table
 # ---------------------------------------------------------
 st.header("1. Upload SKU Files & Set Parameters")
 
@@ -153,7 +155,7 @@ if uploaded_files:
         base_df = pd.DataFrame(rows)
         st.session_state["participant_daily_map"] = daily_map
 
-        # Compute Value Contrib % (volume share; user can replace with value if desired later)
+        # Compute Value Contrib % (volume share)
         grand_total = base_df["_total_demand"].sum()
         base_df["Value Contrib"] = np.where(
             grand_total > 0, (base_df["_total_demand"] / grand_total) * 100.0, 0.0
@@ -167,6 +169,8 @@ if uploaded_files:
             "Lead Time",
             "Review Period",
             "MOQ if any",
+            "Suggested Review Period",
+            "Avg Order Size",
             "Ordering Category",
             "Service Level",
             "Target Level",
@@ -177,12 +181,30 @@ if uploaded_files:
             base_df[ordered_cols],
             use_container_width=True,
             hide_index=True,
-            disabled=["SKU Name", "Average Demand", "CoV", "Value Contrib", "Target Level"],
+            disabled=[
+                "SKU Name",
+                "Average Demand",
+                "CoV",
+                "Value Contrib",
+                "Suggested Review Period",
+                "Avg Order Size",
+                "Target Level",
+            ],
             column_config={
                 "Value Contrib": st.column_config.NumberColumn("Value Contrib (%)", format="%.2f%%"),
                 "Lead Time": st.column_config.NumberColumn("Lead Time (Days)", min_value=0, step=1),
                 "Review Period": st.column_config.NumberColumn("Review Period (Days)", min_value=0, step=1),
                 "MOQ if any": st.column_config.NumberColumn("MOQ if any", min_value=0, step=1),
+                "Suggested Review Period": st.column_config.NumberColumn(
+                    "Suggested Review Period (Days)",
+                    help="MOQ ÷ Average Demand (rounded up). Falls back to current Review Period if MOQ = 0.",
+                    format="%d",
+                ),
+                "Avg Order Size": st.column_config.NumberColumn(
+                    "Avg Order Size (Units)",
+                    help="Expected quantity per order: max(MOQ, Average Demand × Review Period).",
+                    format="%d",
+                ),
                 "Ordering Category": st.column_config.TextColumn(
                     "Ordering Category",
                     help="Group SKUs ordered together (e.g., Vendor A, Weekly PO). Leave blank for Unassigned.",
@@ -221,6 +243,21 @@ if uploaded_files:
 
         final_df["Target Level"] = target_levels
 
+        # Calculate Avg Order Size & Suggested Review Period
+        avg_dem_arr = pd.to_numeric(final_df["Average Demand"], errors="coerce").fillna(0)
+        rp_arr = pd.to_numeric(final_df["Review Period"], errors="coerce").fillna(0)
+        moq_arr = pd.to_numeric(final_df["MOQ if any"], errors="coerce").fillna(0)
+
+        final_df["Avg Order Size"] = np.ceil(
+            np.maximum(moq_arr, avg_dem_arr * rp_arr)
+        ).astype(int)
+
+        final_df["Suggested Review Period"] = np.where(
+            (moq_arr > 0) & (avg_dem_arr > 0),
+            np.ceil(moq_arr / avg_dem_arr).astype(int),
+            rp_arr.astype(int),
+        )
+
         # Normalize blank Ordering Category to "Unassigned"
         final_df["Ordering Category"] = (
             final_df["Ordering Category"]
@@ -256,10 +293,11 @@ if uploaded_files:
 
         filtered_df = final_df[final_df["Ordering Category"].isin(selected_cats)].reset_index(drop=True)
 
-        c_a, c_b, c_c = st.columns(3)
+        c_a, c_b, c_c, c_d = st.columns(4)
         c_a.metric("SKUs in Selection", len(filtered_df))
-        c_b.metric("Total Average Daily Demand", f"{filtered_df['Average Demand'].sum():,.2f}")
-        c_c.metric("Total Target Level (Units)", f"{filtered_df['Target Level'].sum():,}")
+        c_b.metric("Total Avg Daily Demand", f"{filtered_df['Average Demand'].sum():,.2f}")
+        c_c.metric("Total Avg Order Size", f"{filtered_df['Avg Order Size'].sum():,}")
+        c_d.metric("Total Target Level (Units)", f"{filtered_df['Target Level'].sum():,}")
 
         st.dataframe(filtered_df[ordered_cols], use_container_width=True, hide_index=True)
 
