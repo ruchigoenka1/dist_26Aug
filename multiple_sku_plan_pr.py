@@ -10,7 +10,7 @@ st.set_page_config(page_title="Participant SKU Ordering & Inventory Dashboard", 
 st.title("SKU Demand Summary, Ordering Planner & Impact Dashboard")
 st.caption(
     "Upload one file per SKU (Excel or CSV) — SKU Name is picked from the file name. "
-    "Edit parameters inline or download/re-upload the Excel template to compare Historical vs. Simulated inventory, savings, fill rates, and day-by-day behaviour."
+    "Edit parameters inline or download/re-upload the template (.xlsx or .csv) to compare Historical vs. Simulated inventory, savings, fill rates, and day-by-day behaviour."
 )
 
 REQUIRED_COLS = {"Date", "Opening Balance", "Demand/Sales", "Receiving", "Closing Balance"}
@@ -356,22 +356,28 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
 
             input_mode = st.radio(
                 "Choose how to update input columns:",
-                ["Edit directly in table below", "Re-upload completed Excel template"],
+                ["Edit directly in table below", "Re-upload completed template (.xlsx or .csv)"],
                 horizontal=True,
             )
 
-            if input_mode == "Re-upload completed Excel template":
+            if input_mode == "Re-upload completed template (.xlsx or .csv)":
                 filled_tpl = st.file_uploader(
-                    "Upload completed `SKU_Input_Template.xlsx`",
-                    type=["xlsx"],
+                    "Upload completed `SKU_Input_Template.xlsx` or `.csv`",
+                    type=["xlsx", "csv"],
                     key="filled_template",
                 )
                 if filled_tpl:
-                    uploaded_inputs = pd.read_excel(filled_tpl, sheet_name=0)
-                    merge_cols = ["SKU Name"] + [c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
-                    working_df = base_df.drop(columns=[c for c in EDITABLE_COLS if c in uploaded_inputs.columns]).merge(
-                        uploaded_inputs[merge_cols], on="SKU Name", how="left"
-                    )
+                    uploaded_inputs = read_uploaded_file(filled_tpl)
+                    uploaded_inputs.columns = uploaded_inputs.columns.str.strip()
+                    if "SKU Name" in uploaded_inputs.columns:
+                        merge_cols = ["SKU Name"] + [c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
+                        working_df = base_df.drop(
+                            columns=[c for c in EDITABLE_COLS if c in uploaded_inputs.columns]
+                        ).merge(uploaded_inputs[merge_cols], on="SKU Name", how="left")
+                        st.success("Template loaded! You can make further edits directly in the table below.")
+                    else:
+                        st.error("Uploaded file must contain a 'SKU Name' column.")
+                        working_df = base_df.copy()
                 else:
                     working_df = base_df.copy()
             else:
