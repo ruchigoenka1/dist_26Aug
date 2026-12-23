@@ -502,7 +502,7 @@ with st.expander("1. Upload SKU Files & Set Parameters", expanded=True):
 
 
 # ---------------------------------------------------------
-# SECTIONS 2, 3, 4 (All Collapsible)
+# SECTIONS 2, 3, 4, 5 (All Collapsible)
 # ---------------------------------------------------------
 if final_df is not None and not final_df.empty:
     # SECTION 2: Filter by Ordering Category
@@ -543,6 +543,84 @@ if final_df is not None and not final_df.empty:
             file_name="SKU_Target_Levels_Filtered.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
+
+        # Show Average Inventory Value chart ONLY if all SKUs in selection have a positive Unit Value
+        all_have_value_sec2 = (
+            not filtered_df.empty
+            and (pd.to_numeric(filtered_df["Unit Value"], errors="coerce").fillna(0.0) > 0).all()
+        )
+        if all_have_value_sec2:
+            st.subheader("Average Inventory Value: Historical vs. Simulated (Selected Categories)")
+            val_saving_pct_s2 = np.where(
+                filtered_df["Hist Avg Inv (Value)"] > 0,
+                (filtered_df["Inv Saving (Value)"] / filtered_df["Hist Avg Inv (Value)"] * 100.0).round(1),
+                0.0,
+            )
+
+            fig_val_s2 = go.Figure()
+            fig_val_s2.add_trace(go.Bar(
+                x=filtered_df["SKU Name"],
+                y=filtered_df["Hist Avg Inv (Value)"],
+                name="Hist Avg Inv (Value)",
+                marker_color="#7CC4FA",
+                text=[f"{v:,.0f}" for v in filtered_df["Hist Avg Inv (Value)"]],
+                textposition="outside",
+                yaxis="y1",
+            ))
+            fig_val_s2.add_trace(go.Bar(
+                x=filtered_df["SKU Name"],
+                y=filtered_df["Sim Avg Inv (Value)"],
+                name="Sim Avg Inv (Value)",
+                marker_color="#0068C9",
+                text=[f"{v:,.0f}" for v in filtered_df["Sim Avg Inv (Value)"]],
+                textposition="outside",
+                yaxis="y1",
+            ))
+            fig_val_s2.add_trace(go.Scatter(
+                x=filtered_df["SKU Name"],
+                y=val_saving_pct_s2,
+                name="Saving % (Hist − Sim)",
+                mode="lines+markers+text",
+                line=dict(color="#00CC96", width=2.5),
+                marker=dict(
+                    size=9,
+                    color=["#00CC96" if v >= 0 else "#EF553B" for v in val_saving_pct_s2],
+                ),
+                text=[f"{v:+.1f}%" for v in val_saving_pct_s2],
+                textposition="top center",
+                yaxis="y2",
+            ))
+            fig_val_s2 = style_plotly_fig(fig_val_s2)
+            fig_val_s2.update_layout(
+                barmode="group",
+                yaxis=dict(
+                    title="Avg Inventory Value",
+                    showline=True,
+                    linewidth=1,
+                    linecolor="gray",
+                    gridcolor="#2b2b2b",
+                    rangemode="tozero",
+                ),
+                yaxis2=dict(
+                    title="Saving (%)",
+                    overlaying="y",
+                    side="right",
+                    showgrid=False,
+                    zeroline=True,
+                    zerolinecolor="#555555",
+                    ticksuffix="%",
+                ),
+                legend=dict(
+                    orientation="h",
+                    yanchor="bottom",
+                    y=1.02,
+                    xanchor="left",
+                    x=0,
+                ),
+            )
+            st.plotly_chart(fig_val_s2, use_container_width=True)
+        elif not filtered_df.empty:
+            st.info("Enter a positive **Unit Value** for **all SKUs** in this selection to unlock the Average Inventory Value comparison chart.")
 
     # SECTION 3: Visual Impact Dashboard (Dual-Axis Saving % Line + Separate Rows)
     with st.expander("3. Visual Impact Dashboard", expanded=True):
@@ -905,3 +983,170 @@ if final_df is not None and not final_df.empty:
                     f"Enter a positive **Lead Time** and **Review Period** for **{selected_sim_sku}** "
                     "in Section 1 to generate the day-by-day simulation chart."
                 )
+
+    # SECTION 5: Combined Ordering Simulation by Category
+    with st.expander("5. Combined Ordering Simulation by Category", expanded=True):
+        cat_options = sorted(final_df["Ordering Category"].unique().tolist())
+        selected_cat_sim = st.selectbox(
+            "Select an Ordering Category to simulate combined orders:",
+            options=cat_options,
+            key="sec5_selected_category",
+        )
+
+        cat_df = final_df[final_df["Ordering Category"] == selected_cat_sim].reset_index(drop=True)
+        daily_df_map = st.session_state.get("participant_daily_df_map", {})
+
+        valid_cat_skus = []
+        for _, r in cat_df.iterrows():
+            sku = r["SKU Name"]
+            rp = int(pd.to_numeric(r["Review Period"], errors="coerce") or 0)
+            tl = int(pd.to_numeric(r["Target Level"], errors="coerce") or 0)
+            if sku in daily_df_map and rp > 0 and tl > 0:
+                valid_cat_skus.append(r)
+
+        if valid_cat_skus:
+            all_have_value_cat = all(
+                float(pd.to_numeric(r["Unit Value"], errors="coerce") or 0.0) > 0
+                for r in valid_cat_skus
+            )
+
+            sim_results = {}
+            all_dates = None
+            for r in valid_cat_skus:
+                sku = r["SKU Name"]
+                lt = int(pd.to_numeric(r["Lead Time"], errors="coerce") or 0)
+                rp = int(pd.to_numeric(r["Review Period"], errors="coerce") or 0)
+                tl = int(pd.to_numeric(r["Target Level"], errors="coerce") or 0)
+                moq = float(pd.to_numeric(r["MOQ if any"], errors="coerce") or 0.0)
+                uv = float(pd.to_numeric(r["Unit Value"], errors="coerce") or 0.0)
+
+                s_df = run_periodic_simulation(
+                    daily_df=daily_df_map[sku],
+                    lead_time=lt,
+                    review_period=rp,
+                    target_level=tl,
+                    moq=moq,
+                ).set_index("Date")
+                sim_results[sku] = (s_df, uv)
+                all_dates = s_df.index if all_dates is None else all_dates.union(s_df.index)
+
+            all_dates = all_dates.sort_values()
+
+            total_inv_qty = pd.Series(0.0, index=all_dates)
+            total_inv_val = pd.Series(0.0, index=all_dates)
+            demand_dict = {}
+            orders_list = []
+
+            for sku, (s_df, uv) in sim_results.items():
+                aligned = s_df.reindex(all_dates).fillna(0.0)
+                total_inv_qty += aligned["Physical Inventory"]
+                if all_have_value_cat:
+                    total_inv_val += aligned["Physical Inventory"] * uv
+                demand_dict[sku] = aligned["Demand"]
+
+                ord_rows = aligned[aligned["New Order"] > 0][["New Order"]].copy()
+                if not ord_rows.empty:
+                    ord_rows["Date"] = ord_rows.index.strftime("%Y-%m-%d")
+                    ord_rows["SKU Name"] = sku
+                    orders_list.append(ord_rows.reset_index(drop=True))
+
+            # KPI Summary
+            k_c1, k_c2, k_c3, k_c4 = st.columns(4)
+            k_c1.metric("SKUs Simulated", f"{len(valid_cat_skus)}")
+            k_c2.metric("Avg Total Inv (Qty)", f"{total_inv_qty.mean():,.0f}")
+            if all_have_value_cat:
+                k_c3.metric("Avg Total Inv (Value)", f"{total_inv_val.mean():,.0f}")
+            else:
+                k_c3.metric("Avg Total Inv (Value)", "Enter All Unit Values")
+            total_combined_orders = sum(len(x) for x in orders_list)
+            k_c4.metric("Total SKU Order Lines", f"{total_combined_orders}")
+
+            # 1. Total Inventory by Quantity Over Time
+            st.subheader(f"Total Inventory Over Time — Quantity ({selected_cat_sim})")
+            fig_tot_qty = go.Figure()
+            fig_tot_qty.add_trace(go.Scatter(
+                x=all_dates,
+                y=total_inv_qty,
+                mode="lines",
+                name="Total Physical Inventory (Qty)",
+                line=dict(color="skyblue", width=2.5),
+                fill="tozeroy",
+                fillcolor="rgba(135, 206, 235, 0.15)",
+            ))
+            fig_tot_qty = style_plotly_fig(fig_tot_qty)
+            fig_tot_qty.update_layout(xaxis_title="Date", yaxis_title="Total Inventory (Units)")
+            st.plotly_chart(fig_tot_qty, use_container_width=True)
+
+            # 2. Total Inventory by Value Over Time (only if every SKU has a positive Unit Value)
+            if all_have_value_cat:
+                st.subheader(f"Total Inventory Over Time — Value ({selected_cat_sim})")
+                fig_tot_val = go.Figure()
+                fig_tot_val.add_trace(go.Scatter(
+                    x=all_dates,
+                    y=total_inv_val,
+                    mode="lines",
+                    name="Total Physical Inventory (Value)",
+                    line=dict(color="#00CC96", width=2.5),
+                    fill="tozeroy",
+                    fillcolor="rgba(0, 204, 150, 0.15)",
+                ))
+                fig_tot_val = style_plotly_fig(fig_tot_val)
+                fig_tot_val.update_layout(xaxis_title="Date", yaxis_title="Total Inventory (Value)")
+                st.plotly_chart(fig_tot_val, use_container_width=True)
+            else:
+                st.info("Enter a positive **Unit Value** for **every SKU** in this category to unlock the Total Inventory Value chart.")
+
+            # 3. Simulated Demand for Each SKU in Category
+            st.subheader(f"Simulated Daily Demand by SKU ({selected_cat_sim})")
+            fig_dem = go.Figure()
+            for sku, d_series in demand_dict.items():
+                fig_dem.add_trace(go.Scatter(
+                    x=all_dates,
+                    y=d_series,
+                    mode="lines",
+                    name=sku,
+                    line=dict(width=1.8),
+                ))
+            fig_dem = style_plotly_fig(fig_dem)
+            fig_dem.update_layout(xaxis_title="Date", yaxis_title="Daily Demand (Units)")
+            st.plotly_chart(fig_dem, use_container_width=True)
+
+            # 4. Bar Graph: Quantity Ordered by Each Product
+            st.subheader(f"Quantity Ordered by Each Product ({selected_cat_sim})")
+            if orders_list:
+                ord_all_df = pd.concat(orders_list, ignore_index=True)
+                ord_by_sku = ord_all_df.groupby("SKU Name", as_index=False)["New Order"].sum()
+
+                fig_ord_sku = go.Figure()
+                fig_ord_sku.add_trace(go.Bar(
+                    x=ord_by_sku["SKU Name"],
+                    y=ord_by_sku["New Order"],
+                    name="Total Ordered Qty",
+                    marker_color="#00CC96",
+                    text=[f"{v:,.0f}" for v in ord_by_sku["New Order"]],
+                    textposition="outside",
+                ))
+                fig_ord_sku = style_plotly_fig(fig_ord_sku)
+                fig_ord_sku.update_layout(
+                    xaxis_title="SKU Name",
+                    yaxis_title="Total Quantity Ordered (Units)",
+                )
+                st.plotly_chart(fig_ord_sku, use_container_width=True)
+
+                with st.expander("View Combined Order Log (Date × SKU)", expanded=False):
+                    pivot_ord = ord_all_df.pivot_table(
+                        index="Date",
+                        columns="SKU Name",
+                        values="New Order",
+                        aggfunc="sum",
+                        fill_value=0,
+                    )
+                    pivot_ord["Total Ordered (Qty)"] = pivot_ord.sum(axis=1)
+                    st.dataframe(pivot_ord.style.format("{:,.0f}"), use_container_width=True)
+            else:
+                st.info("No orders were triggered during the simulation period for this category.")
+        else:
+            st.info(
+                f"Enter positive **Lead Time** and **Review Period** values in Section 1 for the SKUs in "
+                f"**{selected_cat_sim}** to run the combined ordering simulation."
+            )
