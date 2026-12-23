@@ -766,7 +766,7 @@ if final_df is not None and not final_df.empty:
         else:
             st.info("Select at least one SKU to display the dashboard.")
 
-    # SECTION 4: Physical Inventory vs Historical (Single SKU)
+    # SECTION 4: Physical Inventory vs Historical + Order Placement & MOQ Diagnostics
     with st.expander("4. Physical Inventory vs Historical", expanded=True):
         sim_sku_options = final_df["SKU Name"].tolist()
         if sim_sku_options:
@@ -848,6 +848,58 @@ if final_df is not None and not final_df.empty:
                     f"**SKU:** {selected_sim_sku} | **Lead Time:** {sku_lt}d | **Review Period:** {sku_rp}d | "
                     f"**Target Level (S):** {sku_tl:,} | **MOQ:** {sku_moq:,.0f}"
                 )
+
+                # Order Placement & MOQ Diagnostics (Simulated Case)
+                st.subheader("Order Placement & MOQ Diagnostics")
+                orders_placed = sim_plot_df[sim_plot_df["New Order"] > 0]
+                total_orders = len(orders_placed)
+
+                o1, o2, o3, o4 = st.columns(4)
+                o1.metric("Total Orders Placed", f"{total_orders}")
+                if total_orders > 0:
+                    o2.metric("Average Order Size", f"{orders_placed['New Order'].mean():,.1f}")
+                    o3.metric("Min Order Size", f"{orders_placed['New Order'].min():,.0f}")
+                    o4.metric("Max Order Size", f"{orders_placed['New Order'].max():,.0f}")
+                else:
+                    o2.metric("Average Order Size", "0")
+                    o3.metric("Min Order Size", "0")
+                    o4.metric("Max Order Size", "0")
+
+                fig_orders = go.Figure()
+                fig_orders.add_trace(
+                    go.Scatter(
+                        x=sim_plot_df["Date"],
+                        y=sim_plot_df["New Order"],
+                        mode="lines",
+                        name="Order Quantity",
+                        line=dict(color="#00CC96", width=2),
+                    )
+                )
+                if total_orders > 0:
+                    fig_orders.add_trace(
+                        go.Scatter(
+                            x=orders_placed["Date"],
+                            y=orders_placed["New Order"],
+                            mode="markers",
+                            name="Order Placed",
+                            marker=dict(color="#00CC96", size=8),
+                        )
+                    )
+
+                fig_orders = style_plotly_fig(fig_orders)
+                fig_orders.update_layout(
+                    title=dict(text="Replenishment Order Sizes Over Time", x=0.01, font=dict(size=16)),
+                    xaxis_title="Date",
+                    yaxis_title="Order Quantity",
+                    legend=dict(
+                        orientation="h",
+                        yanchor="bottom",
+                        y=1.02,
+                        xanchor="right",
+                        x=1,
+                    ),
+                )
+                st.plotly_chart(fig_orders, use_container_width=True)
             else:
                 st.info(
                     f"Enter a positive **Lead Time** and **Review Period** for **{selected_sim_sku}** "
