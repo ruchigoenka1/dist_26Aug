@@ -544,7 +544,7 @@ if final_df is not None and not final_df.empty:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
 
-    # SECTION 3: Visual Impact Dashboard (Dual-Axis Saving Line + Separate Rows)
+    # SECTION 3: Visual Impact Dashboard (Dual-Axis Saving % Line + Separate Rows)
     with st.expander("3. Visual Impact Dashboard", expanded=True):
         all_skus = final_df["SKU Name"].tolist()
         selected_skus = st.multiselect(
@@ -590,9 +590,14 @@ if final_df is not None and not final_df.empty:
                     delta_color="normal",
                 )
 
-            # Row 1: Average Inventory Qty (2 Bars on Left Axis + Saving Line on Right Axis)
+            # Row 1: Average Inventory Qty (2 Bars on Left Axis + Saving % Line on Right Axis)
             st.subheader("Average Inventory: Historical vs. Simulated (Qty)")
-            inv_saving = dash_df["Inv Saving (Qty)"].round(0)
+            inv_saving_pct = np.where(
+                dash_df["Hist Avg Inv (Qty)"] > 0,
+                (dash_df["Inv Saving (Qty)"] / dash_df["Hist Avg Inv (Qty)"] * 100.0).round(1),
+                0.0,
+            )
+
             fig_inv = go.Figure()
             fig_inv.add_trace(go.Bar(
                 x=dash_df["SKU Name"],
@@ -614,15 +619,15 @@ if final_df is not None and not final_df.empty:
             ))
             fig_inv.add_trace(go.Scatter(
                 x=dash_df["SKU Name"],
-                y=inv_saving,
-                name="Saving / Diff (Hist − Sim)",
+                y=inv_saving_pct,
+                name="Saving % (Hist − Sim)",
                 mode="lines+markers+text",
                 line=dict(color="#00CC96", width=2.5),
                 marker=dict(
                     size=9,
-                    color=["#00CC96" if v >= 0 else "#EF553B" for v in inv_saving],
+                    color=["#00CC96" if v >= 0 else "#EF553B" for v in inv_saving_pct],
                 ),
-                text=[f"{v:+,.0f}" for v in inv_saving],
+                text=[f"{v:+.1f}%" for v in inv_saving_pct],
                 textposition="top center",
                 yaxis="y2",
             ))
@@ -638,12 +643,13 @@ if final_df is not None and not final_df.empty:
                     rangemode="tozero",
                 ),
                 yaxis2=dict(
-                    title="Saving / Diff (Units)",
+                    title="Saving (%)",
                     overlaying="y",
                     side="right",
                     showgrid=False,
                     zeroline=True,
                     zerolinecolor="#555555",
+                    ticksuffix="%",
                 ),
                 legend=dict(
                     orientation="h",
@@ -683,11 +689,16 @@ if final_df is not None and not final_df.empty:
             fig_fr_line.update_layout(yaxis_title="Fill Rate (%)")
             st.plotly_chart(style_plotly_fig(fig_fr_line, y_range=fr_y_range), use_container_width=True)
 
-            # Optional Row 3: Inventory Value Comparison (2 Bars + Saving Line on Right Axis)
+            # Optional Row 3: Inventory Value Comparison (2 Bars + Saving % Line on Right Axis)
             if dash_df["Hist Avg Inv (Value)"].notna().any():
                 st.subheader("Average Inventory Value: Historical vs. Simulated")
                 val_df = dash_df.dropna(subset=["Hist Avg Inv (Value)"])
-                val_saving = val_df["Inv Saving (Value)"].round(0)
+                val_saving_pct = np.where(
+                    val_df["Hist Avg Inv (Value)"] > 0,
+                    (val_df["Inv Saving (Value)"] / val_df["Hist Avg Inv (Value)"] * 100.0).round(1),
+                    0.0,
+                )
+
                 fig_val = go.Figure()
                 fig_val.add_trace(go.Bar(
                     x=val_df["SKU Name"],
@@ -709,15 +720,15 @@ if final_df is not None and not final_df.empty:
                 ))
                 fig_val.add_trace(go.Scatter(
                     x=val_df["SKU Name"],
-                    y=val_saving,
-                    name="Saving / Diff (Hist − Sim)",
+                    y=val_saving_pct,
+                    name="Saving % (Hist − Sim)",
                     mode="lines+markers+text",
                     line=dict(color="#00CC96", width=2.5),
                     marker=dict(
                         size=9,
-                        color=["#00CC96" if v >= 0 else "#EF553B" for v in val_saving],
+                        color=["#00CC96" if v >= 0 else "#EF553B" for v in val_saving_pct],
                     ),
-                    text=[f"{v:+,.0f}" for v in val_saving],
+                    text=[f"{v:+.1f}%" for v in val_saving_pct],
                     textposition="top center",
                     yaxis="y2",
                 ))
@@ -733,12 +744,13 @@ if final_df is not None and not final_df.empty:
                         rangemode="tozero",
                     ),
                     yaxis2=dict(
-                        title="Saving / Diff (Value)",
+                        title="Saving (%)",
                         overlaying="y",
                         side="right",
                         showgrid=False,
                         zeroline=True,
                         zerolinecolor="#555555",
+                        ticksuffix="%",
                     ),
                     legend=dict(
                         orientation="h",
