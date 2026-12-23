@@ -1255,16 +1255,73 @@ if final_df is not None and not final_df.empty:
                 )
                 st.plotly_chart(fig_ord_sku, use_container_width=True, key="sec6_ord_sku_chart")
 
-                with st.expander("View Combined Order Log (Date × SKU)", expanded=False):
-                    pivot_ord = ord_all_df.pivot_table(
-                        index="Date",
-                        columns="SKU Name",
-                        values="New Order",
-                        aggfunc="sum",
-                        fill_value=0,
+                # 5. Stacked Bar Graph: Orders by Date (One Bar per Order Date, SKUs in Different Colors)
+                st.subheader(f"Orders Placed by Date — SKU Breakdown ({selected_cat_sim})")
+                pivot_ord = ord_all_df.pivot_table(
+                    index="Date",
+                    columns="SKU Name",
+                    values="New Order",
+                    aggfunc="sum",
+                    fill_value=0,
+                ).sort_index()
+
+                fig_ord_date = go.Figure()
+                for sku_col in pivot_ord.columns:
+                    fig_ord_date.add_trace(go.Bar(
+                        x=pivot_ord.index.tolist(),
+                        y=pivot_ord[sku_col],
+                        name=sku_col,
+                        text=[f"{v:,.0f}" if v > 0 else "" for v in pivot_ord[sku_col]],
+                        textposition="inside",
+                    ))
+                fig_ord_date = style_plotly_fig(fig_ord_date)
+                fig_ord_date.update_layout(
+                    barmode="stack",
+                    xaxis=dict(title="Order Date", type="category"),
+                    yaxis_title="Quantity Ordered (Units)",
+                    legend=dict(
+                        orientation="h",
+                        yanchor="bottom",
+                        y=1.02,
+                        xanchor="left",
+                        x=0,
+                    ),
+                )
+                st.plotly_chart(fig_ord_date, use_container_width=True, key="sec6_ord_date_stacked_chart")
+
+                # 6. Orders Table with Dropdown Filter (Only Order Dates)
+                st.subheader(f"Order Details Table ({selected_cat_sim})")
+                order_dates = sorted(ord_all_df["Date"].unique().tolist())
+                selected_order_date = st.selectbox(
+                    "Filter by Order Date (shows only dates with orders placed):",
+                    options=["All Order Dates"] + order_dates,
+                    key="sec6_order_date_filter",
+                )
+
+                if selected_order_date == "All Order Dates":
+                    display_ord_df = (
+                        ord_all_df[["Date", "SKU Name", "New Order"]]
+                        .sort_values(["Date", "SKU Name"])
+                        .reset_index(drop=True)
                     )
-                    pivot_ord["Total Ordered (Qty)"] = pivot_ord.sum(axis=1)
-                    st.dataframe(pivot_ord.style.format("{:,.0f}"), use_container_width=True)
+                else:
+                    display_ord_df = (
+                        ord_all_df[ord_all_df["Date"] == selected_order_date][["Date", "SKU Name", "New Order"]]
+                        .sort_values("SKU Name")
+                        .reset_index(drop=True)
+                    )
+
+                display_ord_df = display_ord_df.rename(columns={"New Order": "Order Qty"})
+                st.dataframe(
+                    display_ord_df.style.format({"Order Qty": "{:,.0f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                with st.expander("View Combined Order Matrix (Date × SKU)", expanded=False):
+                    pivot_matrix = pivot_ord.copy()
+                    pivot_matrix["Total Ordered (Qty)"] = pivot_matrix.sum(axis=1)
+                    st.dataframe(pivot_matrix.style.format("{:,.0f}"), use_container_width=True)
             else:
                 st.info("No orders were triggered during the simulation period for this category.")
         else:
