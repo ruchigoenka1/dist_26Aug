@@ -78,7 +78,7 @@ gt_data_consolidation = st.Page("gt_data_cons.py", title="Green Tech Data Consol
 order_quantity_own_data= st.Page("order_quantity_own_data.py", title="Order Quntity - Own Data", icon="📅")
 velocity_page = st.Page("velocity.py", title="Velocity", icon="📅")
 
-sku_policy_mapper = st.Page("sku_policy_mapper.py", title="SKU Policy Mapping", icon="📅")multiple_sku_plan_pr
+sku_policy_mapper = st.Page("sku_policy_mapper.py", title="SKU Policy Mapping", icon="📅")
 
 multiple_sku_map_pr_page = st.Page("multiple_sku_plan_pr.py", title="Periodic Review - Multiple SKU", icon="📅")
 
