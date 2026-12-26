@@ -81,9 +81,13 @@ velocity_page = st.Page("velocity.py", title="Velocity", icon="📅")
 sku_policy_mapper = st.Page("sku_policy_mapper.py", title="SKU Policy Mapping", icon="📅")
 
 
+# pla convertor
+pla_data_convertor_page = st.Page("pla_data_convertor.py", title="PLA Data Convertor", icon="📅")
+
+
 multiple_sku_map_pr_page = st.Page("multiple_sku_plan_pr.py", title="Periodic Review - Multiple SKU", icon="📅")
 multiple_sku_cr_page = st.Page("multi_skus_cr.py", title="Continous Review - Multiple SKU", icon="📅")
 
 
-pg = st.navigation([sku_policy_mapper,multiple_sku_map_pr_page,multiple_sku_cr_page, sim_page, plot_page, compare_page, compare_seasonal_page, demand_page, order_quantity_page, continuous_page, periodic_page, demand_forecasting_page, age_analysis_page, velocity_page, lead_time_scenario, policy_compare_page,cash_conv_page, scen_comp_page, dual_proc_page, grentec_page, gt_data_consolidation, order_quantity_own_data  ])
+pg = st.navigation([pla_data_convertor_page, sku_policy_mapper,multiple_sku_map_pr_page,multiple_sku_cr_page, sim_page, plot_page, compare_page, compare_seasonal_page, demand_page, order_quantity_page, continuous_page, periodic_page, demand_forecasting_page, age_analysis_page, velocity_page, lead_time_scenario, policy_compare_page,cash_conv_page, scen_comp_page, dual_proc_page, grentec_page, gt_data_consolidation, order_quantity_own_data  ])
 pg.run()
